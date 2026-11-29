@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 // Central API base URL — empty string routes through Next.js /api rewrite proxy (zero CORS issues)
 const API_BASE = "";
 import axios from "axios";
-import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from "recharts";
+import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from "recharts";
 import { UploadCloud, LayoutDashboard, DollarSign, Package, MessageSquare, Bell, Send, CheckCircle, AlertTriangle, Info, LogOut, Search, X, Copy, Check, Sparkles, TrendingUp, Database, FileText, User, Trash2, Menu, Mail, Activity, RefreshCw, Plug, Layers, Zap, ShieldAlert, ArrowUpRight, Eye, Sliders, CheckCircle2, AlertCircle, PlusCircle, ArrowRight, Clock, Pencil, Save, Building2, Calendar, Shield, Key, Lock, FileSpreadsheet, Plus } from "lucide-react";
 
 type UserProfile = {
@@ -1135,7 +1135,28 @@ export default function App() {
   const displayLiveVelocity = hasAnyData ? (bamLive?.recent_velocity_per_day ?? 0) : 0;
   const displayRevenueTrend = hasAnyData ? (overviewData?.revenue_trend || []) : [];
   const displayInventoryData = hasAnyData ? processedInventoryData : [];
-  const displayCategoryDistribution = hasAnyData ? (bamScorecards?.category_distribution || []) : [];
+  const rawCategoryDistribution = useMemo(
+    () => (hasAnyData ? bamScorecards?.category_distribution || [] : []),
+    [hasAnyData, bamScorecards]
+  );
+  const displayCategoryDistribution = useMemo(() => {
+    if (!Array.isArray(rawCategoryDistribution) || rawCategoryDistribution.length === 0) return [];
+    const sorted = [...rawCategoryDistribution].sort((a, b) => (Number(b?.value) || 0) - (Number(a?.value) || 0));
+    if (sorted.length <= 7) return sorted;
+    const top = sorted.slice(0, 7);
+    const rest = sorted.slice(7);
+    const otherVal = rest.reduce((sum, item) => sum + (Number(item?.value) || 0), 0);
+    const otherPct = rest.reduce((sum, item) => sum + (Number(item?.percentage) || 0), 0);
+    return [
+      ...top,
+      {
+        name: "Other",
+        value: Number(otherVal.toFixed(2)),
+        percentage: Number(otherPct.toFixed(1)),
+        color: "#A39E93",
+      },
+    ];
+  }, [rawCategoryDistribution]);
   const displayLiveStream = hasAnyData ? (bamLive?.live_stream || []) : [];
 
   const cumulativeCashflow = useMemo(() => {
@@ -2507,8 +2528,8 @@ export default function App() {
             {/* Row 5: Category Revenue Donut Chart & Live Stream Ticker */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 md:gap-8">
               {/* Category Revenue Distribution Donut Chart */}
-              <div className="bg-white p-6 sm:p-8 rounded-2xl md:rounded-3xl border border-[#EBE5DB] shadow-[0_2px_8px_rgba(0,0,0,0.02)] h-[440px] flex flex-col hover:shadow-md transition-all duration-300">
-                <div className="mb-4 flex items-center justify-between">
+              <div className="bg-white p-6 sm:p-8 rounded-2xl md:rounded-3xl border border-[#EBE5DB] shadow-[0_2px_8px_rgba(0,0,0,0.02)] h-[440px] flex flex-col overflow-hidden hover:shadow-md transition-all duration-300">
+                <div className="mb-3 flex items-center justify-between shrink-0">
                   <div>
                     <h3 className="text-lg font-bold text-[#111827]">Revenue by Category</h3>
                     <p className="text-xs text-[#7A746B]">Revenue distribution by category</p>
@@ -2520,33 +2541,52 @@ export default function App() {
                     <Eye size={13} className="text-[#C5A880]" /> Drill Down All
                   </button>
                 </div>
-                <div className="flex-1 w-full min-h-0 flex items-center justify-center">
+                <div className="flex-1 w-full min-h-0 flex flex-col justify-between">
                   {(displayCategoryDistribution || []).length > 0 && displayCategoryDistribution.some((item: any) => Number(item?.value || 0) > 0) ? (
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={displayCategoryDistribution}
-                          dataKey="value"
-                          nameKey="name"
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={65}
-                          outerRadius={95}
-                          paddingAngle={3}
-                          onClick={(entry) => handleOpenDrilldown(entry?.name)}
-                          className="cursor-pointer outline-none focus:outline-none"
-                        >
-                          {displayCategoryDistribution.map((entry: any, index: number) => (
-                            <Cell key={`cell-${index}`} fill={entry.color || (index % 2 === 0 ? '#0A1628' : '#C5A880')} />
-                          ))}
-                        </Pie>
-                        <Tooltip 
-                          formatter={(value: any) => [`$${Number(value).toLocaleString()}`, 'Revenue']}
-                          contentStyle={{ backgroundColor: '#FFFFFF', borderRadius: '14px', border: '1px solid #EBE5DB', boxShadow: '0 4px 12px rgba(0,0,0,0.06)' }}
-                        />
-                        <Legend verticalAlign="bottom" height={36} iconType="circle" />
-                      </PieChart>
-                    </ResponsiveContainer>
+                    <>
+                      <div className="flex-1 w-full min-h-0">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie
+                              data={displayCategoryDistribution}
+                              dataKey="value"
+                              nameKey="name"
+                              cx="50%"
+                              cy="50%"
+                              innerRadius={58}
+                              outerRadius={88}
+                              paddingAngle={3}
+                              onClick={(entry) => handleOpenDrilldown(entry?.name === "Other" ? "all" : entry?.name)}
+                              className="cursor-pointer outline-none focus:outline-none"
+                            >
+                              {displayCategoryDistribution.map((entry: any, index: number) => (
+                                <Cell key={`cell-${index}`} fill={entry.color || (index % 2 === 0 ? '#0A1628' : '#C5A880')} />
+                              ))}
+                            </Pie>
+                            <Tooltip 
+                              formatter={(value: any) => [`$${Number(value).toLocaleString()}`, 'Revenue']}
+                              contentStyle={{ backgroundColor: '#FFFFFF', borderRadius: '14px', border: '1px solid #EBE5DB', boxShadow: '0 4px 12px rgba(0,0,0,0.06)' }}
+                            />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="pt-2 max-h-[76px] overflow-y-auto shrink-0 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 px-2">
+                        {displayCategoryDistribution.map((entry: any, index: number) => (
+                          <button
+                            key={`${entry.name}-${index}`}
+                            type="button"
+                            onClick={() => handleOpenDrilldown(entry.name === "Other" ? "all" : entry.name)}
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#2C2417] hover:text-[#0A1628] transition-colors cursor-pointer"
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: entry.color || (index % 2 === 0 ? '#0A1628' : '#C5A880') }}
+                            />
+                            <span className="truncate max-w-[130px]">{entry.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
                   ) : (
                     <div className="w-full h-full flex flex-col items-center justify-center text-center p-6 border-2 border-dashed border-[#DDD5C9] rounded-2xl bg-[#FAF7F2]">
                       <div className="w-14 h-14 rounded-2xl bg-white border border-[#DDD5C9] text-[#1B5E39] flex items-center justify-center mb-3 shadow-xs">
