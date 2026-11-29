@@ -109,15 +109,45 @@ def get_bam_live_status(
 # -------------------------------------------------------------
 # 2. ALERTS & NOTIFICATIONS ENGINE (Feature 2)
 # -------------------------------------------------------------
-@router.get("/alerts")
-def get_bam_alerts(
-    db: Session = Depends(get_db), 
-    user_id: int = Depends(get_current_user_id)
-):
-    """Calculates live operational alerts and retrieves user notifications."""
+READ_ALERTS_PLATFORM = "__read_alerts"
+
+
+def _get_read_dynamic_ids(db: Session, user_id: int) -> set[str]:
+    setting = db.query(IntegrationSetting).filter(
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == READ_ALERTS_PLATFORM,
+    ).first()
+    if setting and isinstance(setting.config, dict):
+        return {str(x) for x in (setting.config.get("ids") or [])}
+    return set()
+
+
+def _mark_dynamic_ids_read(db: Session, user_id: int, new_ids: list[str]) -> None:
+    if not new_ids:
+        return
+    setting = db.query(IntegrationSetting).filter(
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == READ_ALERTS_PLATFORM,
+    ).first()
+    existing = list(setting.config.get("ids") or []) if (setting and isinstance(setting.config, dict)) else []
+    merged = existing + [i for i in new_ids if i not in set(existing)]
+    merged = merged[-200:]  # keep bounded
+    if setting:
+        setting.config = {"ids": merged}
+        setting.updated_at = datetime.now(timezone.utc)
+    else:
+        db.add(IntegrationSetting(
+            user_id=user_id,
+            platform=READ_ALERTS_PLATFORM,
+            is_connected=0,
+            config={"ids": merged},
+        ))
+
+
+def _compute_dynamic_alerts(db: Session, user_id: int) -> list[dict]:
     alerts = []
     tx_filter = get_active_transaction_filter(db, user_id)
-    
+
     # Check 1: Low / Out of stock inventory categories (reuse shared inventory service)
     from api.inventory import get_inventory
     inv_items = get_inventory(db=db, user_id=user_id).get("inventory", [])
@@ -133,7 +163,7 @@ def get_bam_alerts(
                 "severity": "critical",
                 "metric_type": "inventory",
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "is_read": 0
+                "is_read": 0,
             })
         elif remaining < 50:
             alerts.append({
@@ -143,41 +173,56 @@ def get_bam_alerts(
                 "severity": "warning",
                 "metric_type": "inventory",
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "is_read": 0
+                "is_read": 0,
             })
-            
+
     # Check 2: Revenue anomaly detection
     daily_sales = db.query(
         Transaction.date,
         func.sum(Transaction.amount).label('rev')
     ).filter(tx_filter).group_by(Transaction.date).order_by(Transaction.date).all()
-    
+
     if len(daily_sales) >= 3:
         revs = [float(row.rev) for row in daily_sales]
         avg_rev = sum(revs) / len(revs)
         latest_rev = revs[-1]
         latest_date = daily_sales[-1].date
-        
+
         if latest_rev < avg_rev * 0.65:
             alerts.append({
                 "id": f"rev-drop-{latest_date}",
-                "title": f"Daily Revenue Drop Detected",
+                "title": "Daily Revenue Drop Detected",
                 "message": f"Revenue on {latest_date} was ${latest_rev:,.2f}, which is 35%+ below your daily moving average (${avg_rev:,.2f}).",
                 "severity": "warning",
                 "metric_type": "revenue",
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "is_read": 0
+                "is_read": 0,
             })
         elif latest_rev > avg_rev * 1.5:
             alerts.append({
                 "id": f"rev-spike-{latest_date}",
-                "title": f"Exceptional Sales Spike",
+                "title": "Exceptional Sales Spike",
                 "message": f"Revenue on {latest_date} reached ${latest_rev:,.2f} (+50% above normal velocity). Excellent performance!",
                 "severity": "success",
                 "metric_type": "revenue",
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "is_read": 0
+                "is_read": 0,
             })
+
+    return alerts
+
+
+@router.get("/alerts")
+def get_bam_alerts(
+    db: Session = Depends(get_db), 
+    user_id: int = Depends(get_current_user_id)
+):
+    """Calculates live operational alerts and retrieves user notifications with persistent read state."""
+    read_dynamic_ids = _get_read_dynamic_ids(db, user_id)
+    alerts = _compute_dynamic_alerts(db, user_id)
+    for alert in alerts:
+        if alert["id"] in read_dynamic_ids:
+            alert["is_read"] = 1
 
     # Retrieve stored database notifications
     db_notifications = db.query(AlertNotification).filter(
@@ -195,7 +240,7 @@ def get_bam_alerts(
             "is_read": n.is_read
         })
 
-    # If no alerts found, provide a healthy heartbeat alert
+    # If no active alerts exist, show a nominal status card already marked read (no false unread badge)
     if not alerts:
         alerts.append({
             "id": "all-systems-healthy",
@@ -204,7 +249,7 @@ def get_bam_alerts(
             "severity": "success",
             "metric_type": "target",
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "is_read": 0
+            "is_read": 1
         })
 
     return {"alerts": alerts, "unread_count": sum(1 for a in alerts if a.get("is_read") == 0)}
@@ -224,8 +269,11 @@ def mark_alert_read(
             if n:
                 n.is_read = 1
                 db.commit()
+        else:
+            _mark_dynamic_ids_read(db, user_id, [alert_id])
+            db.commit()
     except Exception:
-        pass
+        db.rollback()
     return {"status": "success", "alert_id": alert_id}
 
 @router.post("/alerts/read-all")
@@ -234,6 +282,8 @@ def mark_all_alerts_read(
     user_id: int = Depends(get_current_user_id)
 ):
     db.query(AlertNotification).filter(AlertNotification.user_id == user_id).update({"is_read": 1})
+    dynamic_ids = [a["id"] for a in _compute_dynamic_alerts(db, user_id)]
+    _mark_dynamic_ids_read(db, user_id, dynamic_ids)
     db.commit()
     return {"status": "success", "message": "All alerts marked as read."}
 

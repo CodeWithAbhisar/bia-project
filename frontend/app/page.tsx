@@ -466,11 +466,24 @@ export default function App() {
 
   // Feature 2: Mark All Alerts Read
   const handleMarkAllAlertsRead = async () => {
+    setUnreadAlertCount(0);
+    setBamAlerts(prev => prev.map(a => ({ ...a, is_read: 1 })));
     try {
       const config = { headers: { Authorization: `Bearer ${token}` } };
       await axios.post(`${API_BASE}/api/bam/alerts/read-all`, {}, config);
-      setUnreadAlertCount(0);
-      setBamAlerts(prev => prev.map(a => ({ ...a, is_read: 1 })));
+    } catch {
+      // silent
+    }
+  };
+
+  const handleMarkSingleAlertRead = async (alertId: string) => {
+    const target = bamAlerts.find((a) => String(a.id) === String(alertId));
+    if (!target || target.is_read === 1) return;
+    setBamAlerts((prev) => prev.map((a) => (String(a.id) === String(alertId) ? { ...a, is_read: 1 } : a)));
+    setUnreadAlertCount((prev) => Math.max(0, prev - 1));
+    try {
+      const config = { headers: { Authorization: `Bearer ${token}` } };
+      await axios.post(`${API_BASE}/api/bam/alerts/${encodeURIComponent(alertId)}/read`, {}, config);
     } catch {
       // silent
     }
@@ -1855,18 +1868,21 @@ export default function App() {
                       bamAlerts.map((alert: any) => (
                         <div 
                           key={alert.id} 
-                          className={`p-3.5 rounded-2xl border transition-all text-left flex gap-3 ${
+                          onClick={() => handleMarkSingleAlertRead(String(alert.id))}
+                          className={`p-3.5 rounded-2xl border transition-all text-left flex gap-3 cursor-pointer ${
+                            alert.is_read === 1 ? 'opacity-75 ' : ''
+                          }${
                             alert.severity === 'critical' ? 'bg-rose-50/80 border-rose-200/80 text-rose-900' :
                             alert.severity === 'warning' ? 'bg-amber-50/80 border-amber-200/80 text-amber-900' :
                             alert.severity === 'success' ? 'bg-emerald-50/80 border-emerald-200/80 text-emerald-900' :
-                            'bg-blue-50/80 border-blue-200/80 text-blue-900'
+                            'bg-[#FAF7F2] border-[#DDD5C9] text-[#2C2417]'
                           }`}
                         >
                           <div className="shrink-0 mt-0.5">
                             {alert.severity === 'critical' ? <AlertCircle size={16} className="text-rose-600" /> :
                              alert.severity === 'warning' ? <AlertTriangle size={16} className="text-amber-600" /> :
                              alert.severity === 'success' ? <CheckCircle2 size={16} className="text-emerald-600" /> :
-                             <Info size={16} className="text-blue-600" />}
+                             <Info size={16} className="text-[#8A6A34]" />}
                           </div>
                           <div className="flex-1 min-w-0">
                             <p className="text-xs font-extrabold leading-tight">{alert.title}</p>

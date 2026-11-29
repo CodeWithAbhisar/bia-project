@@ -562,6 +562,10 @@ def reset_user_workspace(
     if unlinked_batch:
         db.query(Transaction).filter(Transaction.id.in_(unlinked_batch)).delete(synchronize_session=False)
     db.query(AlertNotification).filter(AlertNotification.user_id == user_id).delete(synchronize_session=False)
+    db.query(IntegrationSetting).filter(
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == "__read_alerts",
+    ).delete(synchronize_session=False)
     db.query(IntegrationSetting).filter(IntegrationSetting.user_id == user_id).update(
         {"is_connected": 0}, synchronize_session=False
     )
