@@ -2,50 +2,42 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 import pandas as pd
+import traceback
 
-from models.database import get_db, Transaction, FileRecord, IntegrationSetting
-from api.auth import get_current_user_id # 1. Import the decoder
+from models.database import get_db, Transaction, get_active_transaction_filter
+from api.auth import get_current_user_id
 
 router = APIRouter()
 
 @router.get("/api/insights")
 def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
     try:
-        file_count = db.query(FileRecord).filter(
-            FileRecord.user_id == user_id,
-            FileRecord.status == "completed"
-        ).count()
-        connected_count = db.query(IntegrationSetting).filter(
-            IntegrationSetting.user_id == user_id,
-            IntegrationSetting.is_connected == 1
-        ).count()
-        if file_count == 0 and connected_count == 0:
-            return {"insights": [{"title": "No Data", "description": "Upload data to see insights.", "type": "info"}]}
+        tx_filter = get_active_transaction_filter(db, user_id)
 
         daily_sales = db.query(
             Transaction.date,
             func.sum(Transaction.amount).label('daily_revenue')
-        ).filter(Transaction.user_id == user_id).group_by(Transaction.date).order_by(Transaction.date).all()
+        ).filter(tx_filter).group_by(Transaction.date).order_by(Transaction.date).all()
+
+        if not daily_sales:
+            return {"insights": [{"title": "No Data", "description": "Upload data to see insights.", "type": "info"}]}
         
         cat_sales = db.query(
             Transaction.category,
             func.sum(Transaction.amount).label('cat_revenue')
-        ).filter(Transaction.user_id == user_id).group_by(Transaction.category).order_by(func.sum(Transaction.amount).desc()).all()
+        ).filter(tx_filter).group_by(Transaction.category).order_by(func.sum(Transaction.amount).desc()).all()
         
         product_sales = db.query(
             Transaction.product_sku,
             func.sum(Transaction.amount).label('prod_revenue'),
             func.count(Transaction.id).label('prod_sold')
-        ).filter(Transaction.user_id == user_id).group_by(Transaction.product_sku).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
+        ).filter(tx_filter).group_by(Transaction.product_sku).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
         
         customer_sales = db.query(
             Transaction.customer_id,
             func.sum(Transaction.amount).label('cust_revenue'),
             func.count(Transaction.id).label('cust_orders')
-        ).filter(Transaction.user_id == user_id).group_by(Transaction.customer_id).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
-        
-        if not daily_sales:
-            return {"insights": [{"title": "No Data", "description": "Upload data to see insights.", "type": "info"}]}
+        ).filter(tx_filter).group_by(Transaction.customer_id).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
         
         df = pd.DataFrame([(row.date, row.daily_revenue) for row in daily_sales], columns=['date', 'revenue'])
         avg_revenue = df['revenue'].mean()
@@ -106,5 +98,6 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
         })
         
         return {"insights": insights}
-    except Exception as e:
+    except Exception:
+        traceback.print_exc()
         return {"insights": []}

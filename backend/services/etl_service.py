@@ -1,3 +1,4 @@
+import gc
 import math
 import json
 import re
@@ -89,7 +90,7 @@ def fallback_heuristic_mapping(columns: list) -> dict:
             ("sales", "total_sales", "revenue", "amount", "total_amount", "grand_total", "order_total", "net_sales", "subtotal", "total", "valor", "receita", "ventas", "faturamento"),
             ("sales", "revenue", "amount", "turnover", "receita", "ventas", "faturamento", "valor"),
             ("total", "value", "montant", "umsatz", "price", "preco", "prix", "preis"),
-            exclude_tokens=("priceeach", "price_each", "unit_price", "unitprice", "msrp", "cost", "cogs", "qty", "quantity", "discount", "tax", "fee", "id", "count"),
+            exclude_tokens=("priceeach", "price_each", "unit_price", "unitprice", "item_price", "itemprice", "selling_price", "sale_price", "msrp", "cost", "cogs", "qty", "quantity", "discount", "tax", "fee", "id", "count", "rate"),
         ))
         for c in columns if c not in used
     ]
@@ -108,8 +109,8 @@ def fallback_heuristic_mapping(columns: list) -> dict:
         if not has_qty:
             mapping["amount"] = _pick_best_column(
                 columns, used,
-                ("price", "priceeach", "price_each", "unit_price", "preco", "prix", "preis"),
-                ("price", "preco", "prix", "preis"),
+                ("price", "priceeach", "price_each", "unit_price", "item_price", "selling_price", "sale_price", "preco", "prix", "preis", "rate"),
+                ("price", "preco", "prix", "preis", "rate"),
                 (),
                 exclude_tokens=("msrp", "cost"),
             )
@@ -191,7 +192,7 @@ Return ONLY a raw JSON object with these exact keys: "date", "amount", "category
 Use the exact original CSV column name as the value, or null if no appropriate column exists.
 """
     try:
-        raw_response = generate_response(prompt)
+        raw_response = generate_response(prompt, timeout=12)
         parsed = clean_json_response(raw_response)
         if parsed:
             validated = {}
@@ -245,6 +246,22 @@ def sanitize_json_value(val):
     return str(val).replace("\x00", "") if not isinstance(val, str) else val.replace("\x00", "")
 
 
+def _normalize_numeric_str(s: str) -> str:
+    """Converts US/EU currency formats ('1,234.56', '1.234,56', '12,50') to dot-decimal float strings."""
+    cleaned = re.sub(r"[^\d.,\-]", "", s)
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        if re.search(r",\d{1,2}$", cleaned):
+            cleaned = cleaned.replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    return cleaned
+
+
 def parse_numeric(val, default: float = 0.0) -> float:
     if val is None:
         return default
@@ -257,7 +274,7 @@ def parse_numeric(val, default: float = 0.0) -> float:
     if not s or s.lower() in {"nan", "none", "null", "n/a", "na", "-"}:
         return default
     is_negative_paren = s.startswith("(") and s.endswith(")")
-    clean_val = re.sub(r"[^\d.\-]", "", s)
+    clean_val = _normalize_numeric_str(s)
     if not clean_val or clean_val in {"-", ".", "-."}:
         return default
     try:
@@ -270,14 +287,31 @@ def parse_numeric(val, default: float = 0.0) -> float:
 
 
 def _series_to_float(series: pd.Series, default: float = 0.0) -> pd.Series:
-    """Fast vectorized string/currency to float parser across an entire chunk Series."""
+    """Fast vectorized string/currency to float parser supporting US & EU decimal conventions."""
     if pd.api.types.is_numeric_dtype(series):
         out = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
         return out.fillna(default).astype(float)
     s = series.astype(str).str.strip()
     is_paren = s.str.startswith("(") & s.str.endswith(")")
-    cleaned = s.str.replace(r"[^\d.\-]", "", regex=True)
-    nums = pd.to_numeric(cleaned, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    stripped = s.str.replace(r"[^\d.,\-]", "", regex=True)
+
+    # Handle European comma decimals when present on non-trivial fraction of rows
+    has_comma = stripped.str.contains(",", regex=False, na=False)
+    if has_comma.any():
+        sample = stripped[has_comma].head(200)
+        eu_both = sample.str.contains(r"\d\.\d{3},\d{1,2}$", regex=True, na=False).any()
+        eu_only = (
+            not sample.str.contains(".", regex=False, na=False).any()
+            and sample.str.contains(r",\d{1,2}$", regex=True, na=False).mean() > 0.5
+        )
+        if eu_both:
+            stripped = stripped.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+        elif eu_only:
+            stripped = stripped.str.replace(",", ".", regex=False)
+        else:
+            stripped = stripped.str.replace(",", "", regex=False)
+
+    nums = pd.to_numeric(stripped, errors="coerce").replace([np.inf, -np.inf], np.nan)
     nums = nums.where(~is_paren, -nums.abs())
     return nums.fillna(default).astype(float)
 
@@ -310,17 +344,25 @@ def normalize_date_series(series: pd.Series, default_date: str, dayfirst: bool |
 
 def detect_csv_config(file_path: str) -> tuple[str, str, list[str], pd.DataFrame]:
     """Probes ONLY the first 100 rows to detect encoding, delimiter, and column headers."""
-    encodings = ("utf-8-sig", "utf-8", "cp1252", "latin1")
+    compression = "gzip" if file_path.lower().endswith(".gz") else "infer"
+    encodings = ("utf-8-sig", "utf-8", "utf-16", "cp1252", "latin1")
     last_err = None
     for enc in encodings:
         try:
             sep = ","
-            df = pd.read_csv(file_path, encoding=enc, nrows=100, on_bad_lines="skip")
+            df = pd.read_csv(file_path, encoding=enc, compression=compression, nrows=100, on_bad_lines="skip")
             if df.shape[1] == 1:
                 first_col = str(df.columns[0])
                 for candidate_sep in (";", "\t", "|"):
                     if candidate_sep in first_col:
-                        df_alt = pd.read_csv(file_path, encoding=enc, sep=candidate_sep, nrows=100, on_bad_lines="skip")
+                        df_alt = pd.read_csv(
+                            file_path,
+                            encoding=enc,
+                            sep=candidate_sep,
+                            compression=compression,
+                            nrows=100,
+                            on_bad_lines="skip",
+                        )
                         if df_alt.shape[1] > 1:
                             df = df_alt
                             sep = candidate_sep
@@ -343,8 +385,9 @@ def detect_csv_config(file_path: str) -> tuple[str, str, list[str], pd.DataFrame
 
 
 def read_csv_resilient(file_path: str) -> pd.DataFrame:
+    compression = "gzip" if file_path.lower().endswith(".gz") else "infer"
     enc, sep, _, _ = detect_csv_config(file_path)
-    df = pd.read_csv(file_path, encoding=enc, sep=sep, on_bad_lines="skip")
+    df = pd.read_csv(file_path, encoding=enc, sep=sep, compression=compression, on_bad_lines="skip")
     df = df.dropna(how="all")
     df = df.loc[:, ~df.columns.astype(str).str.match(r"^Unnamed:\s*\d+$")]
     df.columns = [str(c).strip() for c in df.columns]
@@ -429,10 +472,10 @@ def _flush_batch(db, raw_conn, is_postgres: bool, rows_tuples: list, file_id: in
 
 def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
     """High-throughput vectorized streaming ETL capable of loading 1,000,000+ rows smoothly."""
-    db = db_mod.SessionLocal()
-    bind = db.get_bind()
-    is_postgres = "sqlite" not in str(bind.url)
-    raw_conn = bind.raw_connection() if is_postgres else None
+    compression = "gzip" if file_path.lower().endswith(".gz") else "infer"
+    is_postgres = "sqlite" not in str(db_mod.engine.url)
+    raw_conn = db_mod.engine.raw_connection() if is_postgres else None
+    db = None if is_postgres else db_mod.SessionLocal()
 
     try:
         enc, sep, original_cols, sample_df = detect_csv_config(file_path)
@@ -441,13 +484,17 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
         ai_mapping = ask_llm_for_multilingual_mapping(original_cols, sample_rows)
 
         amount_norm = _norm(ai_mapping.get("amount") or "")
-        is_unit_price_amount = amount_norm in {"price", "priceeach", "price_each", "unit_price", "unitprice", "preco", "prix", "preis"}
+        is_unit_price_amount = amount_norm in {
+            "price", "priceeach", "price_each", "unit_price", "unitprice",
+            "item_price", "itemprice", "selling_price", "sellingprice", "sale_price", "rate",
+            "preco", "prix", "preis",
+        }
         unit_price_col = None
         if (not ai_mapping.get("amount") or is_unit_price_amount) and ai_mapping.get("quantity"):
             unit_price_col = ai_mapping.get("amount") if is_unit_price_amount else _pick_best_column(
                 original_cols, set(),
-                ("priceeach", "price_each", "unit_price", "unitprice", "price", "preco", "prix", "preis"),
-                ("price", "preco", "prix", "preis"),
+                ("priceeach", "price_each", "unit_price", "unitprice", "item_price", "itemprice", "selling_price", "sale_price", "price", "rate", "preco", "prix", "preis"),
+                ("price", "rate", "preco", "prix", "preis"),
                 exclude_tokens=("msrp", "cost"),
             )
             if unit_price_col:
@@ -494,17 +541,27 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
         cost_col = _find_financial_column(original_cols, ("cost", "cogs", "expense", "expenses", "wholesale"))
         net_col = _find_financial_column(original_cols, ("net_profit", "profit", "net_income", "earnings", "earning", "margin"))
 
+        # Preserve string dtypes for IDs/SKUs/dates so leading zeros (004512) and customer IDs never cast as floats (1001.0)
+        text_dtypes = {}
+        for col_name in (date_col, category_col, sku_col, customer_col):
+            if col_name and col_name in original_cols:
+                text_dtypes[col_name] = str
+
         total_rows_loaded = 0
+        chunk_index = 0
         chunk_iter = pd.read_csv(
             file_path,
             encoding=enc,
             sep=sep,
+            compression=compression,
+            dtype=text_dtypes or None,
             chunksize=CSV_CHUNK_SIZE,
             on_bad_lines="skip",
             low_memory=True,
         )
 
         for raw_chunk in chunk_iter:
+            chunk_index += 1
             chunk = _clean_chunk(raw_chunk, original_cols)
             if chunk.empty:
                 continue
@@ -604,13 +661,16 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
 
             total_rows_loaded += n
             _flush_batch(db, raw_conn, is_postgres, batch_tuples, file_id, total_rows_loaded)
+            if chunk_index % 10 == 0:
+                gc.collect()
 
         if total_rows_loaded == 0:
             raise ValueError("CSV file contains no readable data rows.")
 
         return {"status": "Success", "rows_loaded": total_rows_loaded, "detected_mapping": ai_mapping}
     except Exception as e:
-        db.rollback()
+        if db is not None:
+            db.rollback()
         if raw_conn is not None:
             try:
                 raw_conn.rollback()
@@ -623,4 +683,5 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
                 raw_conn.close()
             except Exception:
                 pass
-        db.close()
+        if db is not None:
+            db.close()

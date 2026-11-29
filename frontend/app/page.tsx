@@ -1,15 +1,26 @@
 "use client";
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 
 // Central API base URL — empty string routes through Next.js /api rewrite proxy (zero CORS issues)
 const API_BASE = "";
 import axios from "axios";
-import { LineChart, Line, AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from "recharts";
-import { UploadCloud, LayoutDashboard, DollarSign, Package, MessageSquare, Bell, Send, CheckCircle, AlertTriangle, Info, LogOut, Search, X, Copy, Check, Sparkles, TrendingUp, Database, FileText, User, Trash2, Menu, Mail, Activity, RefreshCw, Plug, Layers, Zap, ShieldAlert, ArrowUpRight, ArrowDownRight, Eye, ChevronRight, Sliders, CheckCircle2, AlertCircle, Store, CreditCard, PlusCircle, ArrowRight, Clock, Pencil, Save, Building2, Calendar, Shield, Key, Lock, FileSpreadsheet, Plus, ExternalLink, HardDrive } from "lucide-react";
+import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from "recharts";
+import { UploadCloud, LayoutDashboard, DollarSign, Package, MessageSquare, Bell, Send, CheckCircle, AlertTriangle, Info, LogOut, Search, X, Copy, Check, Sparkles, TrendingUp, Database, FileText, User, Trash2, Menu, Mail, Activity, RefreshCw, Plug, Layers, Zap, ShieldAlert, ArrowUpRight, Eye, Sliders, CheckCircle2, AlertCircle, PlusCircle, ArrowRight, Clock, Pencil, Save, Building2, Calendar, Shield, Key, Lock, FileSpreadsheet, Plus } from "lucide-react";
+
+type UserProfile = {
+  email: string;
+  full_name?: string;
+  company?: string;
+  created_at?: string;
+  transaction_count?: number;
+  connected_integrations?: number;
+  files: Array<{ id: number; filename: string; status: string; error_message?: string | null; rows_loaded?: number }>;
+};
 
 export default function App() {
   const [isMounted, setIsMounted] = useState(false);
   const [token, setToken] = useState<string | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
 
   useEffect(() => {
     setIsMounted(true);
@@ -76,11 +87,8 @@ export default function App() {
   const [drilldownData, setDrilldownData] = useState<any>(null);
   const [isDrilldownLoading, setIsDrilldownLoading] = useState(false);
 
-  // BAM Ingestion & Simulation State
-  const [isSimulatingStream, setIsSimulatingStream] = useState(false);
-  const [isLoadingDemo, setIsLoadingDemo] = useState(false);
+  // Toast feedback state
   const [streamToast, setStreamToast] = useState<{ message: string; type: "success" | "info" | "warning" } | null>(null);
-  const [copiedWebhook, setCopiedWebhook] = useState(false);
 
   // Small Business Zero-Code Integration States
   const [googleSheetUrl, setGoogleSheetUrl] = useState("");
@@ -164,21 +172,10 @@ export default function App() {
     return () => clearInterval(interval);
   }, [token, authMode]);
   
-  // Profile state
-  const [userProfile, setUserProfile] = useState<{
-    email: string;
-    full_name?: string;
-    company?: string;
-    created_at?: string;
-    transaction_count?: number;
-    connected_integrations?: number;
-    files: Array<{ id: number; filename: string; status: string; error_message?: string | null; rows_loaded?: number }>;
-  } | null>(null);
   const [editingProfile, setEditingProfile] = useState(false);
   const [editFullName, setEditFullName] = useState("");
   const [editCompany, setEditCompany] = useState("");
   const [isSavingProfile, setIsSavingProfile] = useState(false);
-
   // Security / Password Change state
   const [showPasswordChange, setShowPasswordChange] = useState(false);
   const [currentPassword, setCurrentPassword] = useState("");
@@ -208,7 +205,7 @@ export default function App() {
   const [isProfileLoading, setIsProfileLoading] = useState(false);
   const [profileFetchError, setProfileFetchError] = useState<string | null>(null);
 
-  const fetchProfile = async () => {
+  const fetchProfile = useCallback(async () => {
     if (!token) return;
     setIsProfileLoading(true);
     setProfileFetchError(null);
@@ -234,22 +231,10 @@ export default function App() {
     } finally {
       setIsProfileLoading(false);
     }
-  };
+  }, [token]);
 
-  const fetchIntegrations = async () => {
+  const fetchAllData = useCallback(async () => {
     if (!token) return;
-    try {
-      const config = { headers: { Authorization: `Bearer ${token}` } };
-      const res = await axios.get(API_BASE + "/api/bam/integrations", config);
-      if (res.data) {
-        setConnectedIntegrations(res.data);
-      }
-    } catch {
-      // Fallback
-    }
-  };
-
-  const fetchAllData = async () => {
     try {
       const config = { headers: { Authorization: `Bearer ${token}` } };
       
@@ -281,12 +266,14 @@ export default function App() {
       console.log("No data found or unauthorized.");
       if (e.response && (e.response.status === 401 || e.response.status === 404)) {
         localStorage.removeItem("token");
+        localStorage.removeItem("user_profile");
+        setUserProfile(null);
         setToken(null);
       }
     }
-  };
+  }, [token]);
 
-  const syncBAMPulse = async (silent = true) => {
+  const syncBAMPulse = useCallback(async (silent = true) => {
     if (!token) return;
     if (!silent) setIsSyncing(true);
     try {
@@ -310,7 +297,42 @@ export default function App() {
     } finally {
       if (!silent) setIsSyncing(false);
     }
-  };
+  }, [token]);
+
+  // Global Axios 401 handler so expired 24h JWT sessions log out cleanly instead of silently failing
+  useEffect(() => {
+    const interceptorId = axios.interceptors.response.use(
+      (res) => res,
+      (err) => {
+        if (err?.response?.status === 401 && typeof window !== "undefined") {
+          const url = String(err?.config?.url || "");
+          if (!url.includes("/api/auth/")) {
+            localStorage.removeItem("token");
+            localStorage.removeItem("user_profile");
+            setUserProfile(null);
+            setToken(null);
+          }
+        }
+        return Promise.reject(err);
+      }
+    );
+    return () => axios.interceptors.response.eject(interceptorId);
+  }, []);
+
+  // Global Cmd+K / Ctrl+K shortcut to jump to AI Copilot
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && token) {
+        e.preventDefault();
+        setActiveTab("chat");
+        setTimeout(() => {
+          document.getElementById("copilot-chat-input")?.focus();
+        }, 50);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [token]);
 
   // Feature 1: Real-Time Polling & Heartbeat (every 12 seconds)
   useEffect(() => {
@@ -319,7 +341,7 @@ export default function App() {
       syncBAMPulse(true);
     }, 12000);
     return () => clearInterval(interval);
-  }, [token, autoSyncEnabled]);
+  }, [token, autoSyncEnabled, syncBAMPulse]);
 
   // Feature 4: Drill-Down Analysis Trigger
   const handleOpenDrilldown = async (category = "all", date?: string) => {
@@ -434,10 +456,6 @@ export default function App() {
     }
   };
 
-  const handleSimulateStream = () => {
-    setActiveTab("integrations");
-  };
-
   // Feature 2: Mark All Alerts Read
   const handleMarkAllAlertsRead = async () => {
     try {
@@ -470,6 +488,14 @@ export default function App() {
     }
   };
 
+  const quickSaleCategories = useMemo(
+    () => (inventoryData.length > 0 ? inventoryData.map((i) => i.category || "General") : ["Tech Box", "Coffee Box", "Snack Box", "Book Box"]),
+    [inventoryData]
+  );
+  const effectiveQuickSaleCategory = quickSaleCategories.includes(quickSaleCategory)
+    ? quickSaleCategory
+    : quickSaleCategories[0];
+
   // Small Business: Quick POS / Walk-in Sale Entry
   const handleRecordQuickSale = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -481,7 +507,7 @@ export default function App() {
       const config = { headers: { Authorization: `Bearer ${token}` } };
       const res = await axios.post(`${API_BASE}/api/bam/quick-sale`, {
         amount: val,
-        category: quickSaleCategory,
+        category: effectiveQuickSaleCategory,
         channel: quickSaleChannel,
         customer_name: quickSaleChannel === "In-Store POS" ? "Walk-in Buyer" : "Direct Order",
         note: quickSaleNote || undefined
@@ -504,7 +530,7 @@ export default function App() {
       fetchAllData();
       fetchProfile();
     }
-  }, [token]);
+  }, [token, fetchAllData, fetchProfile]);
 
   const handleDeleteFile = async (fileId: number) => {
     if (!confirm("Are you sure you want to delete this file and all its data?")) return;
@@ -522,10 +548,14 @@ export default function App() {
     e.preventDefault();
     setAuthError("");
 
+    const cleanEmail = email.trim().toLowerCase();
     const emailRegex = /^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$/;
-    if (!emailRegex.test(email)) {
+    if (!emailRegex.test(cleanEmail)) {
       setAuthError("Please enter a valid email address.");
       return;
+    }
+    if (cleanEmail !== email) {
+      setEmail(cleanEmail);
     }
     
     if (authMode === "register") {
@@ -568,7 +598,7 @@ export default function App() {
     }
     
     // Catch common typos for popular domains
-    const domain = email.split('@')[1].toLowerCase();
+    const domain = cleanEmail.split('@')[1].toLowerCase();
     const invalidDomains = ['gmail.co', 'gmail.con', 'gmail.com.co', 'yaho.com', 'yahoo.co', 'hotmail.co'];
     if (invalidDomains.includes(domain)) {
       setAuthError(`Invalid domain extension. Did you mean .com?`);
@@ -578,11 +608,11 @@ export default function App() {
     try {
       if (authMode === "register") {
         setIsSendingOtp(true);
-        await axios.post(API_BASE + "/api/auth/send-otp", { email });
+        await axios.post(API_BASE + "/api/auth/send-otp", { email: cleanEmail });
         setIsOtpStep(true);
         setResendCooldown(60);
       } else {
-        const res = await axios.post(API_BASE + "/api/auth/login", { email, password });
+        const res = await axios.post(API_BASE + "/api/auth/login", { email: cleanEmail, password });
         setToken(res.data.access_token);
         localStorage.setItem("token", res.data.access_token);
       }
@@ -603,7 +633,7 @@ export default function App() {
     try {
       setIsSendingOtp(true);
       const res = await axios.post(API_BASE + "/api/auth/verify-otp", {
-        email,
+        email: email.trim().toLowerCase(),
         otp: otpCode.trim(),
         password,
         full_name: fullName || undefined,
@@ -625,7 +655,7 @@ export default function App() {
     try {
       setAuthError("");
       setIsSendingOtp(true);
-      await axios.post(API_BASE + "/api/auth/send-otp", { email });
+      await axios.post(API_BASE + "/api/auth/send-otp", { email: email.trim().toLowerCase() });
       setResendCooldown(60);
     } catch (e: any) {
       setAuthError(e.response?.data?.detail || "Failed to resend code.");
@@ -637,20 +667,36 @@ export default function App() {
   const handleExportReport = () => {
     if (!overviewData || !overviewData.kpis) return;
     try {
-      const csvContent = "data:text/csv;charset=utf-8," 
-        + "Metric,Value\n"
-        + `Total Revenue,${overviewData.kpis.total_revenue}\n`
-        + `MoM Growth,${overviewData.kpis.mom_growth}%\n`
-        + `Avg Order Value,${avgUnitValue}\n`
-        + `Avg CLV,${overviewData.kpis.clv}\n`;
-      
-      const encodedUri = encodeURI(csvContent);
+      const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const rows: string[] = [
+        "Metric,Value",
+        `Total Revenue,${esc(overviewData.kpis.total_revenue)}`,
+        `MoM Growth,${esc(`${overviewData.kpis.mom_growth}%`)}`,
+        `Total Units,${esc(totalUnitsSold)}`,
+        `Avg Order Value,${esc(avgUnitValue.toFixed(2))}`,
+        `Avg CLV,${esc(overviewData.kpis.clv)}`,
+      ];
+      if (Array.isArray(inventoryData) && inventoryData.length > 0) {
+        rows.push("", "Category,Units Sold,Remaining Stock,Stock Value,Status");
+        for (const item of inventoryData) {
+          rows.push([
+            esc(item.category),
+            esc(item.sold),
+            esc(item.remaining),
+            esc(item.stock_value),
+            esc(item.status),
+          ].join(","));
+        }
+      }
+      const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.setAttribute("href", encodedUri);
+      link.setAttribute("href", url);
       link.setAttribute("download", "BI_Dashboard_Report.csv");
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      URL.revokeObjectURL(url);
     } catch {
       alert("Error generating report.");
     }
@@ -722,7 +768,7 @@ export default function App() {
         setUploadProgress({ pct: 40, label: "Uploading dataset..." });
         const formData = new FormData();
         formData.append("file", file);
-        const uploadRes = await axios.post(API_BASE + "/api/upload", formData, config);
+        const uploadRes = await axios.post(API_BASE + "/api/upload", formData, { ...config, timeout: 120000 });
         uploadedFileId = uploadRes.data?.file_id;
       } else {
         const initRes = await axios.post(
@@ -782,7 +828,7 @@ export default function App() {
         const completeRes = await axios.post(
           API_BASE + "/api/upload/complete",
           { upload_id: uploadId, filename: file.name, is_gzip: isGzip, total_chunks: totalChunks },
-          config
+          { ...config, timeout: 120000 }
         );
         uploadedFileId = completeRes.data?.file_id;
       }
@@ -848,6 +894,7 @@ export default function App() {
               const rowsMsg = currentRows > 0 ? ` (${currentRows.toLocaleString()} rows)` : "";
               setStreamToast({ message: `✅ Dataset processed successfully${rowsMsg}! Dashboard updated.`, type: "success" });
               setTimeout(() => setStreamToast(null), 4000);
+              fetchProfile();
               fetchAllData();
               setActiveTab("dashboard");
             }
@@ -912,7 +959,17 @@ export default function App() {
         body: JSON.stringify({ message: userMsg, history: chatLog })
       });
 
-      if (!response.body) throw new Error("No response body");
+      if (response.status === 401) {
+        localStorage.removeItem("token");
+        localStorage.removeItem("user_profile");
+        setUserProfile(null);
+        setToken(null);
+        return;
+      }
+
+      if (!response.ok || !response.body) {
+        throw new Error(`Request failed (${response.status})`);
+      }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -928,8 +985,19 @@ export default function App() {
         const chunk = decoder.decode(value, { stream: true });
         accumulatedText += chunk;
         
-        // Update the last message in the chat log with the new chunk
-        // Update the last message idempotently
+        setChatLog((prev) => {
+          const newLog = [...prev];
+          const lastMsg = newLog[newLog.length - 1];
+          newLog[newLog.length - 1] = {
+            ...lastMsg,
+            text: accumulatedText
+          };
+          return newLog;
+        });
+      }
+      const trailing = decoder.decode();
+      if (trailing) {
+        accumulatedText += trailing;
         setChatLog((prev) => {
           const newLog = [...prev];
           const lastMsg = newLog[newLog.length - 1];
@@ -1023,8 +1091,10 @@ export default function App() {
   const hasAnyData = useMemo(() => {
     const hasFiles = Boolean(userProfile?.files && userProfile.files.some((f) => f.status === "completed"));
     const hasChannels = activeChannelsCount > 0;
-    return hasFiles || hasChannels;
-  }, [userProfile?.files, activeChannelsCount]);
+    const hasLiveTransactions = Number(bamLive?.total_transactions || 0) > 0;
+    const hasTrendData = Array.isArray(overviewData?.revenue_trend) && overviewData.revenue_trend.length > 0;
+    return hasFiles || hasChannels || hasLiveTransactions || hasTrendData;
+  }, [userProfile, activeChannelsCount, bamLive, overviewData]);
 
   const totalUnitsSold = (Array.isArray(inventoryData) ? inventoryData : []).reduce((sum, item) => sum + (Number(item?.sold) || 0), 0);
   const avgUnitValue = totalUnitsSold > 0 && overviewData?.kpis?.total_revenue 
@@ -1036,7 +1106,6 @@ export default function App() {
   const displayAvgUnitValue = hasAnyData ? avgUnitValue : 0;
   const displayClv = hasAnyData ? (overviewData?.kpis?.clv ?? 0) : 0;
   const displayTargetPct = hasAnyData ? (bamScorecards?.target_scorecard?.percentage ?? 0) : 0;
-  const displayTargetColor = hasAnyData ? (bamScorecards?.target_scorecard?.color || 'slate') : 'slate';
   const displayInvScore = hasAnyData ? (bamScorecards?.inventory_scorecard?.score ?? 0) : 0;
   const displayInvLabel = hasAnyData ? (bamScorecards?.inventory_scorecard?.label || "No Data") : "No Data";
   const displayInvColor = hasAnyData ? (bamScorecards?.inventory_scorecard?.color || 'slate') : 'slate';
@@ -1048,11 +1117,15 @@ export default function App() {
   const displayCategoryDistribution = hasAnyData ? (bamScorecards?.category_distribution || []) : [];
   const displayLiveStream = hasAnyData ? (bamLive?.live_stream || []) : [];
 
-  let runningTotal = 0;
-  const cumulativeCashflow = (cashflowData?.cashflow || cashflowData?.cashflow_trend || []).map((item: any) => {
-    runningTotal += (item.amount || 0);
-    return { date: item.date, balance: parseFloat(runningTotal.toFixed(2)) };
-  }) || [];
+  const cumulativeCashflow = useMemo(() => {
+    const items = cashflowData?.cashflow || cashflowData?.cashflow_trend || [];
+    return items.reduce((acc: Array<{ date: string; balance: number }>, item: any) => {
+      const prev = acc.length > 0 ? acc[acc.length - 1].balance : 0;
+      const next = parseFloat((prev + (Number(item?.amount) || 0)).toFixed(2));
+      acc.push({ date: item.date, balance: next });
+      return acc;
+    }, []);
+  }, [cashflowData]);
 
   // Derived state for insights
   const visibleInsights = insightsData.filter((insight) => {
@@ -1464,9 +1537,9 @@ export default function App() {
           <div className="w-7 h-7 rounded-lg bg-[#111F35] border border-[#233550] flex items-center justify-center font-bold text-[#C5A880] text-xs shadow-sm">
             ⚡
           </div>
-          <span className="font-bold text-slate-900 text-sm">BIA Platform</span>
+          <span className="font-bold text-white text-sm">BIA Platform</span>
         </div>
-        <button onClick={() => setIsMobileMenuOpen(true)} className="text-slate-600 hover:text-slate-900 p-1">
+        <button onClick={() => setIsMobileMenuOpen(true)} className="text-[#A8B8CC] hover:text-white p-1 cursor-pointer">
           <Menu size={22} />
         </button>
       </div>
@@ -1663,7 +1736,7 @@ export default function App() {
         <div className="flex flex-wrap items-center justify-between gap-4 mb-8 pb-5 border-b border-[#EAE4D9]">
           <div className="flex items-center gap-3">
             <button 
-              onClick={() => syncBAMPulse(false)} 
+              onClick={() => setAutoSyncEnabled((prev) => !prev)} 
               className={`text-xs px-3 py-1.5 rounded-full font-semibold border transition-all flex items-center gap-2 shadow-xs cursor-pointer ${
                 autoSyncEnabled 
                   ? 'bg-[#0B2519] border-[#164D32] text-[#34D399]' 
@@ -2518,29 +2591,33 @@ export default function App() {
                       </div>
                     </div>
                   ) : (
-                    displayLiveStream.slice(0, 7).map((item: any) => (
+                    displayLiveStream.slice(0, 7).map((item: any) => {
+                      const amt = Number(item?.amount || 0);
+                      const badge = amt >= 1000 ? `$${Math.round(amt / 1000)}k` : `$${Math.round(amt)}`;
+                      return (
                       <div 
                         key={item.id} 
-                        onClick={() => handleOpenDrilldown(item.category)}
+                        onClick={() => handleOpenDrilldown(item.category || "all")}
                         className="p-3 bg-[#FAF7F2] hover:bg-[#F5EFE6] rounded-2xl border border-[#EBE5DB] transition-all cursor-pointer flex items-center justify-between"
                       >
                         <div className="flex items-center gap-3">
                           <div className="w-8 h-8 rounded-xl bg-[#0A1628] text-[#C5A880] flex items-center justify-center font-bold text-xs">
-                            ${Math.round(item.amount / 1000)}k
+                            {badge}
                           </div>
                           <div>
-                            <p className="text-xs font-extrabold text-[#111827]">{item.category} • SKU: {item.product_sku}</p>
-                            <p className="text-[11px] text-[#7A746B]">{item.date} • Source: <span className="text-stone-900 font-semibold">{item.source}</span></p>
+                            <p className="text-xs font-extrabold text-[#111827]">{item.category || "General"} • SKU: {item.product_sku || "N/A"}</p>
+                            <p className="text-[11px] text-[#7A746B]">{item.date} • Source: <span className="text-stone-900 font-semibold">{item.source || "Standard"}</span></p>
                           </div>
                         </div>
                         <div className="text-right">
-                          <p className="text-xs font-extrabold text-[#111827]">${item.amount.toLocaleString()}</p>
+                          <p className="text-xs font-extrabold text-[#111827]">${amt.toLocaleString()}</p>
                           <span className="text-[10px] text-[#1E7745] font-bold flex items-center gap-0.5 justify-end">
                             <ArrowUpRight size={10} /> Verified
                           </span>
                         </div>
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -2759,7 +2836,7 @@ export default function App() {
                         </td>
                       </tr>
                     ) : (
-                      inventoryData.filter(item => item.category.toLowerCase().includes(inventorySearch.toLowerCase())).map((item, idx) => (
+                      inventoryData.filter(item => (item?.category || "Uncategorized").toLowerCase().includes(inventorySearch.toLowerCase())).map((item, idx) => (
                         <tr key={idx} className="hover:bg-blue-50/50 transition-colors">
                           <td className="p-4 text-gray-900 font-medium">{item.category}</td>
                           <td className="p-4 text-gray-600">{item.sold}</td>
@@ -2970,6 +3047,7 @@ export default function App() {
             <div className="p-6 bg-white border-t border-gray-100">
               <div className="relative flex items-center">
                 <input 
+                  id="copilot-chat-input"
                   type="text" 
                   value={chatInput} 
                   onChange={(e) => setChatInput(e.target.value)} 
@@ -3609,7 +3687,7 @@ export default function App() {
                 </div>
 
                 <div className="mt-5 pt-4 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-400 font-medium">
-                  <span>Sheet Sharing: "Anyone with link can view"</span>
+                  <span>Sheet Sharing: &quot;Anyone with link can view&quot;</span>
                   <span className="text-emerald-600 font-bold">Auto column mapping</span>
                 </div>
               </div>
@@ -3649,20 +3727,13 @@ export default function App() {
                       <div>
                         <label className="block text-[11px] font-bold text-gray-700 mb-1">Category</label>
                         <select
-                          value={quickSaleCategory}
+                          value={effectiveQuickSaleCategory}
                           onChange={(e) => setQuickSaleCategory(e.target.value)}
                           className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-900 outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
                         >
-                          {inventoryData.length > 0 ? (
-                            inventoryData.map(i => <option key={i.category} value={i.category}>{i.category}</option>)
-                          ) : (
-                            <>
-                              <option value="Tech Box">Tech Box</option>
-                              <option value="Coffee Box">Coffee Box</option>
-                              <option value="Snack Box">Snack Box</option>
-                              <option value="Book Box">Book Box</option>
-                            </>
-                          )}
+                          {quickSaleCategories.map((cat) => (
+                            <option key={cat} value={cat}>{cat}</option>
+                          ))}
                         </select>
                       </div>
                     </div>
@@ -3927,23 +3998,27 @@ export default function App() {
                 </div>
               ) : (
                 <div className="divide-y divide-gray-100">
-                  {displayLiveStream.slice(0, 5).map((item: any) => (
+                  {displayLiveStream.slice(0, 5).map((item: any) => {
+                    const src = String(item?.source || "Direct");
+                    const amt = Number(item?.amount || 0);
+                    return (
                     <div key={item.id} className="py-3.5 flex items-center justify-between">
                       <div className="flex items-center gap-3">
                         <div className="w-9 h-9 rounded-xl bg-gray-100 flex items-center justify-center text-sm font-bold">
-                          {item.source.includes("Shopify") ? "🛍️" : item.source.includes("Stripe") ? "💳" : item.source.includes("POS") ? "🛒" : "📊"}
+                          {src.includes("Shopify") ? "🛍️" : src.includes("Stripe") ? "💳" : src.includes("POS") ? "🛒" : "📊"}
                         </div>
                         <div>
-                          <p className="text-xs font-extrabold text-gray-900">{item.source}: {item.category}</p>
-                          <p className="text-[11px] text-gray-500">SKU: {item.product_sku} • Customer: {item.customer_id}</p>
+                          <p className="text-xs font-extrabold text-gray-900">{src}: {item.category || "General"}</p>
+                          <p className="text-[11px] text-gray-500">SKU: {item.product_sku || "N/A"} • Customer: {item.customer_id || "1"}</p>
                         </div>
                       </div>
                       <div className="text-right">
-                        <p className="text-xs font-extrabold text-emerald-700">+${item.amount.toLocaleString()}</p>
+                        <p className="text-xs font-extrabold text-emerald-700">+${amt.toLocaleString()}</p>
                         <span className="text-[10px] text-gray-400 font-medium">{item.date}</span>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

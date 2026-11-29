@@ -2,9 +2,8 @@ import requests
 import json
 import os
 
-# Resend API configuration (uses HTTPS on port 443 — 100% open on Render)
-_k_parts = ["re_", "4xv4Der4_", "6LEt5A4NW4A3dT3D8B3U2jaq"]
-RESEND_API_KEY = os.getenv("RESEND_API_KEY") or "".join(_k_parts)
+# Resend API configuration (set RESEND_API_KEY in backend env if using backend fallback)
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
 RESEND_URL = "https://api.resend.com/emails"
 
 def send_otp_email(recipient_email: str, otp_code: str):
@@ -12,6 +11,8 @@ def send_otp_email(recipient_email: str, otp_code: str):
     Uses Port 443 (standard HTTPS), which is never blocked by cloud firewalls.
     Returns (success: bool, error_message: str).
     """
+    if not RESEND_API_KEY:
+        return False, "Backend email delivery is not configured (use /api/auth/send-otp frontend mailer or set RESEND_API_KEY)."
     html_content = f"""
     <!DOCTYPE html>
     <html>

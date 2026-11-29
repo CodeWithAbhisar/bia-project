@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+import traceback
 
-from models.database import get_db, Transaction, FileRecord, IntegrationSetting
+from models.database import get_db, Transaction, get_active_transaction_filter
 from api.auth import get_current_user_id
 
 router = APIRouter()
@@ -11,26 +12,7 @@ router = APIRouter()
 @router.get("/api/inventory")
 def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
     try:
-        # Check if user has any completed uploaded files or active connected channels
-        file_count = db.query(FileRecord).filter(
-            FileRecord.user_id == user_id,
-            FileRecord.status == "completed"
-        ).count()
-        connected_count = db.query(IntegrationSetting).filter(
-            IntegrationSetting.user_id == user_id,
-            IntegrationSetting.is_connected == 1
-        ).count()
-
-        if file_count == 0 and connected_count == 0:
-            return {
-                "inventory": [],
-                "metrics": {
-                    "total_stock_value": 0.0,
-                    "stock_turnover_ratio": 0.0,
-                    "stockout_rate": 0.0,
-                    "carrying_cost": 0.0
-                }
-            }
+        tx_filter = get_active_transaction_filter(db, user_id)
 
         # Aggregate everything in 1 SQL GROUP BY query (<150ms even for 1M+ rows)
         sales_by_category = db.query(
@@ -40,7 +22,18 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
             func.sum(Transaction.units_sold).label('real_sold'),
             func.count(Transaction.units_sold).label('has_sold_count'),
             func.count(Transaction.stock_remaining).label('has_rem_count'),
-        ).filter(Transaction.user_id == user_id).group_by(Transaction.category).all()
+        ).filter(tx_filter).group_by(Transaction.category).all()
+
+        if not sales_by_category:
+            return {
+                "inventory": [],
+                "metrics": {
+                    "total_stock_value": 0.0,
+                    "stock_turnover_ratio": 0.0,
+                    "stockout_rate": 0.0,
+                    "carrying_cost": 0.0
+                }
+            }
 
         inventory_list = []
         total_stock_value = 0.0
@@ -70,26 +63,36 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
                 'latest_date': None,
             }
 
-        # If stock_remaining scalar column is present, fetch latest snapshot per category cleanly
+        # Fetch true latest stock_remaining per category via window function so older categories aren't missed
         if has_any_remaining_col:
+            ranked_sub = (
+                db.query(
+                    Transaction.category.label("cat"),
+                    Transaction.stock_remaining.label("rem_val"),
+                    func.row_number()
+                    .over(
+                        partition_by=Transaction.category,
+                        order_by=[Transaction.date.desc(), Transaction.id.desc()],
+                    )
+                    .label("rn"),
+                )
+                .filter(tx_filter, Transaction.stock_remaining.isnot(None))
+                .subquery()
+            )
             rem_rows = (
-                db.query(Transaction.category, Transaction.date, Transaction.stock_remaining)
-                .filter(Transaction.user_id == user_id, Transaction.stock_remaining.isnot(None))
-                .order_by(Transaction.date.desc(), Transaction.id.desc())
-                .limit(len(category_stats) * 5 + 50)
+                db.query(ranked_sub.c.cat, ranked_sub.c.rem_val)
+                .filter(ranked_sub.c.rn == 1)
                 .all()
             )
-            seen_cats = set()
-            for cat, tx_date, rem_val in rem_rows:
-                if cat in category_stats and cat not in seen_cats:
+            for cat, rem_val in rem_rows:
+                if cat in category_stats:
                     category_stats[cat]['real_remaining'] = max(0, int(rem_val))
-                    seen_cats.add(cat)
 
         if any_scalar_inventory:
             needs_legacy_raw_scan = False
         else:
             first_tx = db.query(Transaction.raw_data).filter(
-                Transaction.user_id == user_id,
+                tx_filter,
                 Transaction.raw_data.isnot(None),
             ).first()
             first_raw = first_tx[0] if first_tx and isinstance(first_tx[0], dict) else {}
@@ -98,7 +101,7 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
         if needs_legacy_raw_scan:
             raw_txs = (
                 db.query(Transaction.category, Transaction.date, Transaction.raw_data)
-                .filter(Transaction.user_id == user_id, Transaction.raw_data.isnot(None))
+                .filter(tx_filter, Transaction.raw_data.isnot(None))
                 .execution_options(stream_results=True)
                 .yield_per(2000)
             )
@@ -174,6 +177,7 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
             }
         }
     except Exception:
+        traceback.print_exc()
         return {
             "inventory": [],
             "metrics": {

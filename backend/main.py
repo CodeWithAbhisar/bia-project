@@ -1,6 +1,7 @@
 from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, BackgroundTasks, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
+from contextlib import asynccontextmanager
 from typing import Optional
 import os
 import re
@@ -12,7 +13,7 @@ import hashlib
 
 load_dotenv()
 
-from models.database import get_db, FileRecord, ArchivedFile
+from models.database import get_db, FileRecord, ArchivedFile, SessionLocal
 from services.etl_service import process_and_load_csv
 from services.analytics_engine import get_overview_data, get_cashflow_data
 
@@ -23,24 +24,65 @@ from api.inventory import router as inventory_router
 from api.insights import router as insights_router
 from api.bam import router as bam_router
 
-app = FastAPI()
 
-# Allow all origins and any vercel preview/production domain
+def _recover_interrupted_uploads():
+    """Marks orphaned in-flight uploads from prior crashes/restarts as failed and removes temp staging files."""
+    db = SessionLocal()
+    try:
+        from models.database import Transaction
+        stale_records = db.query(FileRecord).filter(FileRecord.status == "processing").all()
+        for rec in stale_records:
+            db.query(Transaction).filter(Transaction.file_id == rec.id).delete()
+            rec.status = "failed"
+            rec.error_message = "Processing interrupted by server restart. Please re-upload the file."
+        if stale_records:
+            db.commit()
+    except Exception as e:
+        print(f"Startup upload recovery notice: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
+    try:
+        for entry in os.listdir("."):
+            if entry.startswith("temp_upload_") or (entry.startswith("temp_") and not os.path.isdir(entry)):
+                if os.path.isdir(entry):
+                    shutil.rmtree(entry, ignore_errors=True)
+                elif entry.endswith((".csv", ".gz", ".pdf", ".txt", ".part")):
+                    os.remove(entry)
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _recover_interrupted_uploads()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+# Allow frontend Vercel/custom origins and localhost cleanly
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
     allow_origin_regex=r".*",
     allow_methods=["*"],
     allow_headers=["*"],
     allow_credentials=True,
 )
 
+
+@app.get("/")
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "bia-backend"}
+
 # 2. Lock the upload route to require a token, and use the real user ID
 import uuid
 
 def background_process_file(file_location: str, user_id: int, file_id: int, filename: str):
-    from models.database import SessionLocal, FileRecord, Transaction
-    db = SessionLocal()
+    from models.database import FileRecord, Transaction
+    from services.vector_service import delete_file_vectors
     try:
         lower_name = filename.lower()
         if lower_name.endswith('.csv'):
@@ -51,34 +93,43 @@ def background_process_file(file_location: str, user_id: int, file_id: int, file
             process_document(file_location, user_id=user_id, file_id=file_id)
         else:
             raise ValueError("Unsupported file type. Please upload .csv, .pdf, or .txt.")
-        
-        # update status
-        record = db.query(FileRecord).filter(FileRecord.id == file_id).first()
-        if record:
-            record.status = "completed"
-            record.error_message = None
-            db.commit()
+
+        db = SessionLocal()
+        try:
+            record = db.query(FileRecord).filter(FileRecord.id == file_id).first()
+            if record:
+                record.status = "completed"
+                record.error_message = None
+                db.commit()
+            else:
+                # User deleted the file while processing was still underway; remove late rows/vectors
+                db.query(Transaction).filter(Transaction.file_id == file_id).delete()
+                db.commit()
+                delete_file_vectors(user_id, file_id)
+        finally:
+            db.close()
     except Exception as e:
         import traceback
         traceback.print_exc()
-        db.rollback()
+        db = SessionLocal()
         try:
-            # Remove any partially committed transactions from this failed file
             db.query(Transaction).filter(Transaction.file_id == file_id).delete()
             record = db.query(FileRecord).filter(FileRecord.id == file_id).first()
             if record:
                 record.status = "failed"
                 record.error_message = str(e)[:500]
             db.commit()
+            delete_file_vectors(user_id, file_id)
         except Exception:
             db.rollback()
+        finally:
+            db.close()
     finally:
         if os.path.exists(file_location):
             try:
                 os.remove(file_location)
             except Exception:
                 pass
-        db.close()
 
 
 def _cleanup_stale_part_files():
@@ -95,17 +146,27 @@ def _cleanup_stale_part_files():
         pass
 
 
-def _enqueue_uploaded_file(file_location: str, filename: str, user_id: int, background_tasks: BackgroundTasks, db: Session):
+def _enqueue_uploaded_file(
+    file_location: str,
+    filename: str,
+    user_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session,
+    precomputed_hash: str | None = None,
+):
     if not os.path.exists(file_location) or os.path.getsize(file_location) == 0:
         if os.path.exists(file_location):
             os.remove(file_location)
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    sha256_hash = hashlib.sha256()
-    with open(file_location, "rb") as f:
-        for byte_block in iter(lambda: f.read(65536), b""):
-            sha256_hash.update(byte_block)
-    file_hash = sha256_hash.hexdigest()
+    if precomputed_hash:
+        file_hash = precomputed_hash
+    else:
+        sha256_hash = hashlib.sha256()
+        with open(file_location, "rb") as f:
+            for byte_block in iter(lambda: f.read(65536), b""):
+                sha256_hash.update(byte_block)
+        file_hash = sha256_hash.hexdigest()
 
     existing_file = db.query(FileRecord).filter(
         FileRecord.user_id == user_id,
@@ -199,6 +260,7 @@ def complete_chunked_upload(
 
     safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
     final_path = f"temp_{uuid.uuid4().hex}_{safe_filename}"
+    precomputed_hash = None
 
     try:
         if is_gzip:
@@ -209,15 +271,40 @@ def complete_chunked_upload(
                         shutil.copyfileobj(src, gz_out, length=65536)
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-            with gzip.open(gz_path, "rb") as gz_in, open(final_path, "wb") as raw_out:
-                shutil.copyfileobj(gz_in, raw_out, length=65536)
-            os.remove(gz_path)
+            # Single-pass gunzip hash in memory; keep compressed .csv.gz on disk for CSVs (saves disk & avoids proxy timeout)
+            sha256_hash = hashlib.sha256()
+            if filename.lower().endswith(".csv"):
+                with gzip.open(gz_path, "rb") as gz_in:
+                    while True:
+                        block = gz_in.read(262144)
+                        if not block:
+                            break
+                        sha256_hash.update(block)
+                precomputed_hash = sha256_hash.hexdigest()
+                final_path = gz_path
+            else:
+                with gzip.open(gz_path, "rb") as gz_in, open(final_path, "wb") as raw_out:
+                    while True:
+                        block = gz_in.read(262144)
+                        if not block:
+                            break
+                        sha256_hash.update(block)
+                        raw_out.write(block)
+                os.remove(gz_path)
+                precomputed_hash = sha256_hash.hexdigest()
         else:
+            sha256_hash = hashlib.sha256()
             with open(final_path, "wb") as raw_out:
                 for pf in part_files:
                     with open(os.path.join(stage_dir, pf), "rb") as src:
-                        shutil.copyfileobj(src, raw_out, length=65536)
+                        while True:
+                            block = src.read(262144)
+                            if not block:
+                                break
+                            sha256_hash.update(block)
+                            raw_out.write(block)
             shutil.rmtree(stage_dir, ignore_errors=True)
+            precomputed_hash = sha256_hash.hexdigest()
     except Exception as exc:
         shutil.rmtree(stage_dir, ignore_errors=True)
         for p in (final_path, f"{final_path}.gz"):
@@ -225,7 +312,7 @@ def complete_chunked_upload(
                 os.remove(p)
         raise HTTPException(status_code=400, detail=f"Failed to assemble uploaded file: {exc}")
 
-    return _enqueue_uploaded_file(final_path, filename, user_id, background_tasks, db)
+    return _enqueue_uploaded_file(final_path, filename, user_id, background_tasks, db, precomputed_hash=precomputed_hash)
 
 
 @app.post("/api/upload")
@@ -258,7 +345,17 @@ def get_user_profile(user_id: int = Depends(get_current_user_id), db: Session = 
         transaction_count = 0
         try:
             from models.database import Transaction
-            transaction_count = db.query(Transaction).filter(Transaction.user_id == user_id).count()
+            completed_csv_files = [f for f in files if f.status == "completed" and f.filename.lower().endswith(".csv")]
+            needs_legacy_count = any((getattr(f, "rows_loaded", 0) or 0) == 0 for f in completed_csv_files)
+            if needs_legacy_count:
+                transaction_count = db.query(Transaction).filter(Transaction.user_id == user_id).count()
+            else:
+                file_rows_sum = sum(int(getattr(f, "rows_loaded", 0) or 0) for f in completed_csv_files)
+                direct_rows = db.query(Transaction).filter(
+                    Transaction.user_id == user_id,
+                    Transaction.file_id.is_(None),
+                ).count()
+                transaction_count = file_rows_sum + direct_rows
         except Exception:
             db.rollback()
 
@@ -321,6 +418,7 @@ def update_user_profile(req: dict, user_id: int = Depends(get_current_user_id), 
 def delete_user_file(file_id: int, user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
     from models.database import Transaction, IntegrationSetting
     from services.archive_service import archive_file_transactions
+    from services.vector_service import delete_file_vectors
     file_record = db.query(FileRecord).filter(FileRecord.id == file_id, FileRecord.user_id == user_id).first()
     if not file_record:
         raise HTTPException(status_code=404, detail="File not found")
@@ -331,8 +429,9 @@ def delete_user_file(file_id: int, user_id: int = Depends(get_current_user_id), 
     except Exception as e:
         print(f"Archive notice: {e}")
     
-    # 2. Delete associated transactions
+    # 2. Delete associated transactions & ChromaDB vectors
     db.query(Transaction).filter(Transaction.file_id == file_id).delete()
+    delete_file_vectors(user_id, file_id)
     
     # 3. Delete the file record
     db.delete(file_record)
@@ -352,9 +451,10 @@ def delete_user_file(file_id: int, user_id: int = Depends(get_current_user_id), 
 
 @app.post("/api/user/reset-workspace")
 def reset_user_workspace(user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
-    """Purges all transactions, file records, and alerts for the user so workspace is a fresh clean slate."""
+    """Purges all transactions, file records, vectors, and alerts for the user so workspace is a fresh clean slate."""
     from models.database import Transaction, AlertNotification, IntegrationSetting
     from services.archive_service import archive_all_user_transactions
+    from services.vector_service import delete_user_vectors
     
     # Preserve everything the user is about to lose into the hidden developer archive
     try:
@@ -367,6 +467,7 @@ def reset_user_workspace(user_id: int = Depends(get_current_user_id), db: Sessio
     db.query(AlertNotification).filter(AlertNotification.user_id == user_id).delete()
     db.query(IntegrationSetting).filter(IntegrationSetting.user_id == user_id).update({"is_connected": 0})
     db.commit()
+    delete_user_vectors(user_id)
     return {"status": "Success", "message": "All workspace data and transactions purged."}
 
 # Developer-only: view hidden archive of deleted files / workspace resets.

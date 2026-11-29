@@ -1,6 +1,6 @@
-from sqlalchemy import create_engine, Column, Integer, String, Float, JSON, DateTime, Index, func
+from sqlalchemy import create_engine, Column, Integer, String, Float, JSON, DateTime, Index, func, and_, or_
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import sessionmaker, Session
 from datetime import datetime, timezone
 import os
 
@@ -27,6 +27,7 @@ is_sqlite = "sqlite" in SQLALCHEMY_DATABASE_URL
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
     connect_args={"check_same_thread": False} if is_sqlite else {},
+    **({} if is_sqlite else {"pool_pre_ping": True, "pool_recycle": 300}),
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -46,6 +47,7 @@ class Transaction(Base):
         Index("ix_transactions_user_date", "user_id", "date"),
         Index("ix_transactions_user_cat", "user_id", "category"),
         Index("ix_transactions_user_file", "user_id", "file_id"),
+        Index("ix_transactions_user_id_desc", "user_id", "id"),
     )
     
     id = Column(Integer, primary_key=True, index=True)
@@ -159,8 +161,26 @@ try:
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_date ON transactions (user_id, date)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_cat ON transactions (user_id, category)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_file ON transactions (user_id, file_id)")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_id_desc ON transactions (user_id, id)")
 except Exception as e:
     print(f"Auto-migration notice: {e}")
+
+
+def get_active_transaction_filter(db: Session, user_id: int):
+    """Filters transactions to exclude incomplete/failed files while allowing completed files & direct/store events."""
+    incomplete_ids = [
+        fid
+        for (fid,) in db.query(FileRecord.id)
+        .filter(FileRecord.user_id == user_id, FileRecord.status != "completed")
+        .all()
+    ]
+    if not incomplete_ids:
+        return Transaction.user_id == user_id
+    return and_(
+        Transaction.user_id == user_id,
+        or_(Transaction.file_id.is_(None), ~Transaction.file_id.in_(incomplete_ids)),
+    )
+
 
 def get_db():
     db = SessionLocal()

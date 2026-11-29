@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
-from models.database import get_db, Transaction, FileRecord, IntegrationSetting, User
+from models.database import get_db, Transaction, User, get_active_transaction_filter
 from api.auth import get_current_user_id
 from services.sarvam_client import generate_response_stream
 
@@ -29,25 +29,15 @@ def chat_with_assistant(
     user_id: int = Depends(get_current_user_id),
 ):
     try:
-        file_count = db.query(FileRecord).filter(
-            FileRecord.user_id == user_id,
-            FileRecord.status == "completed",
-        ).count()
-        connected_count = db.query(IntegrationSetting).filter(
-            IntegrationSetting.user_id == user_id,
-            IntegrationSetting.is_connected == 1,
-        ).count()
-
-        total_rows = 0
-        if file_count > 0 or connected_count > 0:
-            total_rows = db.query(func.count(Transaction.id)).filter(Transaction.user_id == user_id).scalar() or 0
+        tx_filter = get_active_transaction_filter(db, user_id)
+        total_rows = db.query(func.count(Transaction.id)).filter(tx_filter).scalar() or 0
 
         if total_rows == 0:
             data_context = "No transaction data has been uploaded yet."
         else:
             cat_rows = (
                 db.query(Transaction.category, func.sum(Transaction.amount).label("cat_rev"))
-                .filter(Transaction.user_id == user_id)
+                .filter(tx_filter)
                 .group_by(Transaction.category)
                 .all()
             )
@@ -58,7 +48,7 @@ def chat_with_assistant(
 
             # Probe first row schema without loading ORM rows into RAM
             first_tx = db.query(Transaction.raw_data).filter(
-                Transaction.user_id == user_id,
+                tx_filter,
                 Transaction.raw_data.isnot(None),
             ).first()
             original_columns = list(first_tx[0].keys()) if first_tx and isinstance(first_tx[0], dict) else []
@@ -69,7 +59,7 @@ def chat_with_assistant(
                 func.sum(Transaction.cost_amount),
                 func.sum(Transaction.net_profit_amount),
                 func.sum(Transaction.units_sold),
-            ).filter(Transaction.user_id == user_id).first()
+            ).filter(tx_filter).first()
 
             raw_metrics = {}
             if scalar_agg:
@@ -120,6 +110,11 @@ def chat_with_assistant(
             else:
                 user_display = "the user"
 
+            gm = fin_metrics.get('gross_margin')
+            nm = fin_metrics.get('net_margin')
+            gm_display = f"{gm}%" if gm is not None else "N/A"
+            nm_display = f"{nm}%" if nm is not None else "N/A"
+
             data_context = (
                 f"Current Dataset Summary for {user_display}:\n"
                 f"- Total Records (Units): {total_rows}\n"
@@ -131,8 +126,8 @@ def chat_with_assistant(
                 f"- Customer Lifetime Value (CLV): ${kpis.get('clv', 0)}\n"
                 f"- Month-over-Month Growth: {kpis.get('mom_growth', 0)}%\n"
                 f"- Top Region: {kpis.get('top_region', 'N/A')}\n"
-                f"- Gross Margin: {fin_metrics.get('gross_margin') or 'N/A'}%\n"
-                f"- Net Margin: {fin_metrics.get('net_margin') or 'N/A'}%\n"
+                f"- Gross Margin: {gm_display}\n"
+                f"- Net Margin: {nm_display}\n"
                 f"- Operating Cash Flow: ${fin_metrics.get('operating_cash_flow', 0)}\n"
                 f"- Burn Rate: ${fin_metrics.get('burn_rate', 0)}/month\n\n"
                 f"[INVENTORY METRICS]\n"

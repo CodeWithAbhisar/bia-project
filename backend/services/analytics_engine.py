@@ -2,7 +2,7 @@ from datetime import datetime
 import pandas as pd
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from models.database import FileRecord, IntegrationSetting, Transaction
+from models.database import Transaction, get_active_transaction_filter
 from services.etl_service import parse_numeric
 
 
@@ -27,21 +27,16 @@ def _parse_mixed_dates(date_series: pd.Series) -> pd.Series:
 
 
 def get_overview_data(db: Session, user_id: int):
-    # Check if user has completed uploaded files or active connected store channels
-    file_count = db.query(FileRecord).filter(
-        FileRecord.user_id == user_id,
-        FileRecord.status == "completed",
-    ).count()
-    connected_count = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id,
-        IntegrationSetting.is_connected == 1,
-    ).count()
+    tx_filter = get_active_transaction_filter(db, user_id)
+    daily_sales = (
+        db.query(Transaction.date, func.sum(Transaction.amount).label("daily_revenue"))
+        .filter(tx_filter)
+        .group_by(Transaction.date)
+        .order_by(Transaction.date)
+        .all()
+    )
 
-    # If the user has not uploaded any completed dataset and has no active integrations,
-    # purge unlinked test artifacts and return clean authentic empty state.
-    if file_count == 0 and connected_count == 0:
-        db.query(Transaction).filter(Transaction.user_id == user_id, Transaction.file_id == None).delete()
-        db.commit()
+    if not daily_sales:
         return {
             "kpis": {
                 "total_revenue": 0.0,
@@ -51,14 +46,6 @@ def get_overview_data(db: Session, user_id: int):
             },
             "revenue_trend": [],
         }
-
-    daily_sales = (
-        db.query(Transaction.date, func.sum(Transaction.amount).label("daily_revenue"))
-        .filter(Transaction.user_id == user_id)
-        .group_by(Transaction.date)
-        .order_by(Transaction.date)
-        .all()
-    )
 
     df = pd.DataFrame([(row.date, row.daily_revenue) for row in daily_sales], columns=["date", "revenue"])
 
@@ -80,7 +67,7 @@ def get_overview_data(db: Session, user_id: int):
 
             unique_customers = (
                 db.query(func.count(func.distinct(Transaction.customer_id)))
-                .filter(Transaction.user_id == user_id)
+                .filter(tx_filter)
                 .scalar()
                 or 1
             )
@@ -116,17 +103,17 @@ def get_overview_data(db: Session, user_id: int):
 
 
 def get_cashflow_data(db: Session, user_id: int):
-    # Check if user has completed uploaded files or active connected store channels
-    file_count = db.query(FileRecord).filter(
-        FileRecord.user_id == user_id,
-        FileRecord.status == "completed",
-    ).count()
-    connected_count = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id,
-        IntegrationSetting.is_connected == 1,
-    ).count()
+    tx_filter = get_active_transaction_filter(db, user_id)
 
-    if file_count == 0 and connected_count == 0:
+    daily_sales = (
+        db.query(Transaction.date, func.sum(Transaction.amount).label("daily_revenue"))
+        .filter(tx_filter)
+        .group_by(Transaction.date)
+        .order_by(Transaction.date)
+        .all()
+    )
+
+    if not daily_sales:
         return {
             "cashflow": [],
             "financial_metrics": {
@@ -139,14 +126,6 @@ def get_cashflow_data(db: Session, user_id: int):
                 "roi": None,
             },
         }
-
-    daily_sales = (
-        db.query(Transaction.date, func.sum(Transaction.amount).label("daily_revenue"))
-        .filter(Transaction.user_id == user_id)
-        .group_by(Transaction.date)
-        .order_by(Transaction.date)
-        .all()
-    )
 
     df = pd.DataFrame([(row.date, row.daily_revenue) for row in daily_sales], columns=["date", "amount"])
     cashflow_list = []
@@ -189,7 +168,7 @@ def get_cashflow_data(db: Session, user_id: int):
             func.sum(Transaction.net_profit_amount),
             func.count(Transaction.cost_amount),
             func.count(Transaction.net_profit_amount),
-        ).filter(Transaction.user_id == user_id).first()
+        ).filter(tx_filter).first()
 
         if agg and ((agg[2] or 0) > 0 or (agg[3] or 0) > 0):
             if (agg[2] or 0) > 0:
@@ -202,7 +181,7 @@ def get_cashflow_data(db: Session, user_id: int):
             # Legacy fallback if rows predated scalar cost_amount/net_profit_amount columns
             tx_rows = (
                 db.query(Transaction.raw_data)
-                .filter(Transaction.user_id == user_id, Transaction.raw_data.isnot(None))
+                .filter(tx_filter, Transaction.raw_data.isnot(None))
                 .execution_options(stream_results=True)
                 .yield_per(2000)
             )

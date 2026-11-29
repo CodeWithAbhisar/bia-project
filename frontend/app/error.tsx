@@ -16,8 +16,9 @@ export default function Error({
   const handleResetSession = () => {
     try {
       localStorage.removeItem("token");
+      localStorage.removeItem("user_profile");
     } catch {}
-    window.location.href = "/";
+    window.location.reload();
   };
 
   return (

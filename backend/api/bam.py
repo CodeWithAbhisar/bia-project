@@ -9,7 +9,7 @@ import os
 import requests
 import re
 
-from models.database import get_db, Transaction, User, AlertNotification, FileRecord, IntegrationSetting
+from models.database import get_db, Transaction, AlertNotification, FileRecord, IntegrationSetting, get_active_transaction_filter
 from api.auth import get_current_user_id
 
 router = APIRouter(prefix="/api/bam", tags=["bam"])
@@ -23,7 +23,7 @@ class IntegrationDisconnectRequest(BaseModel):
     platform: str
 
 class QuickSaleRequest(BaseModel):
-    amount: float
+    amount: float = Field(..., gt=0, description="Sale amount must be greater than zero")
     category: str = "General"
     channel: str = "In-Store POS"
     customer_name: Optional[str] = "Walk-in"
@@ -60,16 +60,16 @@ def get_bam_live_status(
     user_id: int = Depends(get_current_user_id)
 ):
     """Provides high-frequency live operational pulse for Real-Time Activity Monitoring."""
-    file_count = db.query(FileRecord).filter(
-        FileRecord.user_id == user_id,
-        FileRecord.status == "completed"
-    ).count()
-    connected_count = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id,
-        IntegrationSetting.is_connected == 1
-    ).count()
+    tx_filter = get_active_transaction_filter(db, user_id)
 
-    if file_count == 0 and connected_count == 0:
+    agg = db.query(
+        func.count(Transaction.id),
+        func.sum(Transaction.amount),
+    ).filter(tx_filter).first()
+    total_tx_count = int(agg[0] or 0) if agg else 0
+    total_revenue = float(agg[1] or 0.0) if agg else 0.0
+
+    if total_tx_count == 0:
         return {
             "status": "online",
             "sync_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -79,13 +79,10 @@ def get_bam_live_status(
             "live_stream": []
         }
 
-    # Fetch recent transactions
+    # Fetch recent transactions (uses composite (user_id, id) index)
     recent_txs = db.query(Transaction).filter(
-        Transaction.user_id == user_id
+        tx_filter
     ).order_by(desc(Transaction.id)).limit(10).all()
-    
-    total_tx_count = db.query(func.count(Transaction.id)).filter(Transaction.user_id == user_id).scalar() or 0
-    total_revenue = db.query(func.sum(Transaction.amount)).filter(Transaction.user_id == user_id).scalar() or 0.0
 
     # Format live event stream
     events = []
@@ -100,12 +97,11 @@ def get_bam_live_status(
             "source": (tx.raw_data or {}).get("source", "Standard Stream")
         })
 
-    # Calculate active status
     return {
         "status": "online",
         "sync_timestamp": datetime.now(timezone.utc).isoformat(),
         "total_transactions": total_tx_count,
-        "total_revenue": round(float(total_revenue), 2),
+        "total_revenue": round(total_revenue, 2),
         "recent_velocity_per_day": round(total_tx_count / 30.0, 1) if total_tx_count > 0 else 0,
         "live_stream": events
     }
@@ -120,6 +116,7 @@ def get_bam_alerts(
 ):
     """Calculates live operational alerts and retrieves user notifications."""
     alerts = []
+    tx_filter = get_active_transaction_filter(db, user_id)
     
     # Check 1: Low / Out of stock inventory categories (reuse shared inventory service)
     from api.inventory import get_inventory
@@ -153,7 +150,7 @@ def get_bam_alerts(
     daily_sales = db.query(
         Transaction.date,
         func.sum(Transaction.amount).label('rev')
-    ).filter(Transaction.user_id == user_id).group_by(Transaction.date).order_by(Transaction.date).all()
+    ).filter(tx_filter).group_by(Transaction.date).order_by(Transaction.date).all()
     
     if len(daily_sales) >= 3:
         revs = [float(row.rev) for row in daily_sales]
@@ -243,6 +240,36 @@ def mark_all_alerts_read(
 # -------------------------------------------------------------
 # 3. DATA INTEGRATION HUB & INGESTION WEBHOOK (Feature 3)
 # -------------------------------------------------------------
+def _build_transaction(
+    user_id: int,
+    date_str: str,
+    amount: float,
+    category: str,
+    product_sku: str,
+    customer_id: str,
+    raw_data: dict,
+) -> Transaction:
+    amt = round(float(amount), 2)
+    cost = round(amt * 0.65, 2)
+    net = round(amt * 0.15, 2)
+    raw = dict(raw_data)
+    raw.setdefault("cost", cost)
+    raw.setdefault("net_profit", net)
+    raw.setdefault("sold", 1)
+    return Transaction(
+        user_id=user_id,
+        date=date_str,
+        amount=amt,
+        category=category,
+        product_sku=product_sku,
+        customer_id=customer_id,
+        cost_amount=cost,
+        net_profit_amount=net,
+        units_sold=1,
+        raw_data=raw,
+    )
+
+
 @router.post("/ingest")
 def ingest_data_stream(
     payload: IngestBatchRequest, 
@@ -259,17 +286,17 @@ def ingest_data_stream(
     
     for item in payload.transactions:
         tx_date = item.date or today_str
-        raw = item.raw_data or {}
+        raw = dict(item.raw_data or {})
         raw["source"] = payload.source_system or item.source or "API Ingest"
         
-        tx = Transaction(
+        tx = _build_transaction(
             user_id=user_id,
-            date=tx_date,
+            date_str=tx_date,
             amount=float(item.amount),
             category=item.category or "Uncategorized",
             product_sku=item.product_sku or "UNKNOWN",
             customer_id=item.customer_id or "1",
-            raw_data=raw
+            raw_data=raw,
         )
         db.add(tx)
         inserted_count += 1
@@ -277,7 +304,6 @@ def ingest_data_stream(
         # Real-time alert triggers on high-value or unusual transactions
         if item.amount >= 3000.0:
             alerts_triggered.append(f"High-value event: ${item.amount:,.2f} in {item.category}")
-            # Persist alert notification
             notif = AlertNotification(
                 user_id=user_id,
                 title="BAM Trigger: High Value Order Ingested",
@@ -314,18 +340,17 @@ def simulate_live_erp_event(
     amount = round(random.uniform(250.0, 3200.0), 2)
     today_str = datetime.now().strftime("%Y-%m-%d")
     
-    new_tx = Transaction(
+    new_tx = _build_transaction(
         user_id=user_id,
-        date=today_str,
+        date_str=today_str,
         amount=amount,
         category=chosen_cat,
         product_sku=chosen_sku,
         customer_id=f"CUST-{random.randint(100, 999)}",
-        raw_data={"source": chosen_source, "timestamp": datetime.now().isoformat()}
+        raw_data={"source": chosen_source, "timestamp": datetime.now().isoformat()},
     )
     db.add(new_tx)
     
-    # Add real-time event notification
     notif = AlertNotification(
         user_id=user_id,
         title=f"Live Feed: {chosen_source}",
@@ -366,7 +391,6 @@ def seed_sample_store_data(
     now = datetime.now()
     created_txs = []
     
-    # Generate 25 transactions spread across the last 30 days
     for i in range(25):
         days_ago = random.randint(0, 28)
         tx_date = (now - timedelta(days=days_ago)).strftime("%Y-%m-%d")
@@ -374,14 +398,14 @@ def seed_sample_store_data(
         amount = round(random.uniform(prod["price_min"], prod["price_max"]), 2)
         source = random.choice(sources)
         
-        tx = Transaction(
+        tx = _build_transaction(
             user_id=user_id,
-            date=tx_date,
+            date_str=tx_date,
             amount=amount,
             category=prod["cat"],
             product_sku=prod["sku"],
             customer_id=f"CUST-{random.randint(101, 899)}",
-            raw_data={"source": source, "timestamp": (now - timedelta(days=days_ago, hours=random.randint(1, 10))).isoformat()}
+            raw_data={"source": source, "timestamp": (now - timedelta(days=days_ago, hours=random.randint(1, 10))).isoformat()},
         )
         created_txs.append(tx)
         db.add(tx)
@@ -421,14 +445,14 @@ def record_quick_sale(
 ):
     """Easy Point-of-Sale / Walk-in entry form for small business owners."""
     today_str = datetime.now().strftime("%Y-%m-%d")
-    new_tx = Transaction(
+    new_tx = _build_transaction(
         user_id=user_id,
-        date=today_str,
+        date_str=today_str,
         amount=float(req.amount),
         category=req.category or "General",
         product_sku=req.note or "Counter Sale",
         customer_id=req.customer_name or "Walk-in",
-        raw_data={"source": req.channel or "In-Store POS", "timestamp": datetime.now().isoformat()}
+        raw_data={"source": req.channel or "In-Store POS", "timestamp": datetime.now().isoformat()},
     )
     db.add(new_tx)
     
@@ -458,8 +482,10 @@ def sync_google_sheet(
     match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
     if match:
         sheet_id = match.group(1)
-        csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
-    elif "http" in url:
+        gid_match = re.search(r"[?#&]gid=(\d+)", url)
+        gid_suffix = f"&gid={gid_match.group(1)}" if gid_match else ""
+        csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv{gid_suffix}"
+    elif url.startswith(("http://", "https://")):
         csv_url = url
     else:
         raise HTTPException(status_code=400, detail="Invalid Google Sheet link. Please paste a standard Google Sheets sharing link.")
@@ -468,8 +494,14 @@ def sync_google_sheet(
         res = requests.get(csv_url, timeout=15)
         if res.status_code != 200:
             raise HTTPException(status_code=400, detail="Could not access Google Sheet. Please check that sharing is set to 'Anyone with the link can view'.")
+
+        ctype = (res.headers.get("content-type") or "").lower()
+        preview = res.text[:256].lstrip().lower()
+        if "text/html" in ctype or preview.startswith(("<!doctype html", "<html")):
+            raise HTTPException(status_code=400, detail="Google Sheet is private or requires sign-in. Set sharing to 'Anyone with the link can view'.")
         
         temp_path = f"temp_gsheet_{user_id}_{int(datetime.now().timestamp())}.csv"
+        rec = None
         try:
             with open(temp_path, "wb") as f:
                 f.write(res.content)
@@ -485,13 +517,24 @@ def sync_google_sheet(
             if existing:
                 raise HTTPException(status_code=400, detail="This exact Google Sheet snapshot has already been synced.")
 
-            rec = FileRecord(user_id=user_id, file_hash=file_hash, filename=f"{sheet_name}.csv", status="processing")
+            rec = FileRecord(user_id=user_id, file_hash=file_hash, filename=f"{sheet_name}.csv", status="processing", rows_loaded=0)
             db.add(rec)
             db.commit()
             db.refresh(rec)
 
             process_and_load_csv(temp_path, user_id=user_id, file_id=rec.id)
             rec.status = "completed"
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception as sync_err:
+            db.rollback()
+            if rec is not None:
+                db.query(Transaction).filter(Transaction.file_id == rec.id).delete()
+                rec.status = "failed"
+                rec.error_message = str(sync_err)[:500]
+                db.commit()
+            raise
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
@@ -524,7 +567,8 @@ def get_drilldown_analysis(
     user_id: int = Depends(get_current_user_id)
 ):
     """Provides SQL-aggregated investigative drill-down even across 1M+ row datasets."""
-    query = db.query(Transaction).filter(Transaction.user_id == user_id)
+    tx_filter = get_active_transaction_filter(db, user_id)
+    query = db.query(Transaction).filter(tx_filter)
 
     if category and category.lower() != "all":
         query = query.filter(Transaction.category == category)
@@ -610,16 +654,16 @@ def get_bam_scorecards(
     user_id: int = Depends(get_current_user_id)
 ):
     """Calculates BAM health scorecards, Target vs Actual gauges, and Donut breakdown data."""
-    file_count = db.query(FileRecord).filter(
-        FileRecord.user_id == user_id,
-        FileRecord.status == "completed"
-    ).count()
-    connected_count = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id,
-        IntegrationSetting.is_connected == 1
-    ).count()
+    tx_filter = get_active_transaction_filter(db, user_id)
 
-    if file_count == 0 and connected_count == 0:
+    agg = db.query(
+        func.count(Transaction.id),
+        func.sum(Transaction.amount),
+    ).filter(tx_filter).first()
+    total_tx_count = int(agg[0] or 0) if agg else 0
+    total_rev = float(agg[1] or 0.0) if agg else 0.0
+
+    if total_tx_count == 0:
         return {
             "target_scorecard": {
                 "target": 50000.0,
@@ -639,13 +683,8 @@ def get_bam_scorecards(
             "category_distribution": []
         }
 
-    # 1. Total revenue & target scorecard
-    total_rev = db.query(func.sum(Transaction.amount)).filter(Transaction.user_id == user_id).scalar() or 0.0
-    total_rev = float(total_rev)
-    total_tx_count = db.query(func.count(Transaction.id)).filter(Transaction.user_id == user_id).scalar() or 0
-    
-    # If no data exists, keep status as pending/0% instead of guessing
-    if total_tx_count == 0 or total_rev == 0:
+    # 1. Target scorecard
+    if total_rev == 0:
         monthly_target = 50000.0
         target_pct = 0.0
         target_status = "pending"
@@ -700,7 +739,7 @@ def get_bam_scorecards(
     cat_sales = db.query(
         Transaction.category,
         func.sum(Transaction.amount).label('cat_rev')
-    ).filter(Transaction.user_id == user_id).group_by(Transaction.category).order_by(desc(func.sum(Transaction.amount))).all()
+    ).filter(tx_filter).group_by(Transaction.category).order_by(desc(func.sum(Transaction.amount))).all()
     
     palette = ["#3B82F6", "#10B981", "#8B5CF6", "#F59E0B", "#EC4899", "#6366F1", "#14B8A6"]
     category_distribution = []

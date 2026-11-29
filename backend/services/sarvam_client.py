@@ -8,7 +8,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("SARVAM_API_KEY", "")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODEL = "gemini-flash-lite-latest" 
 
-def generate_response(prompt: str) -> str:
+def generate_response(prompt: str, timeout: int = 60) -> str:
     if not GEMINI_API_KEY:
         return "AI key not configured: set GEMINI_API_KEY in the backend environment."
     payload = {
@@ -18,7 +18,7 @@ def generate_response(prompt: str) -> str:
     }
     headers = {"Authorization": f"Bearer {GEMINI_API_KEY}", "Content-Type": "application/json"}
     try:
-        response = requests.post(GEMINI_URL, json=payload, headers=headers, timeout=60)
+        response = requests.post(GEMINI_URL, json=payload, headers=headers, timeout=timeout)
         response.raise_for_status()
         return response.json()['choices'][0]['message']['content']
     except Exception as e:
