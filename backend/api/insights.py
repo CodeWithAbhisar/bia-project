@@ -4,7 +4,7 @@ from sqlalchemy import func
 import pandas as pd
 import traceback
 
-from models.database import get_db, Transaction, get_active_transaction_filter
+from models.database import get_db, Transaction, get_active_transaction_filter, get_completed_rollup_summary
 from api.auth import get_current_user_id
 
 router = APIRouter()
@@ -30,14 +30,16 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
         product_sales = db.query(
             Transaction.product_sku,
             func.sum(Transaction.amount).label('prod_revenue'),
-            func.count(Transaction.id).label('prod_sold')
+            func.sum(func.coalesce(Transaction.record_count, 1)).label('prod_sold')
         ).filter(tx_filter).group_by(Transaction.product_sku).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
         
         customer_sales = db.query(
             Transaction.customer_id,
             func.sum(Transaction.amount).label('cust_revenue'),
-            func.count(Transaction.id).label('cust_orders')
-        ).filter(tx_filter).group_by(Transaction.customer_id).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
+            func.sum(func.coalesce(Transaction.record_count, 1)).label('cust_orders')
+        ).filter(tx_filter, Transaction.customer_id != "BATCH").group_by(Transaction.customer_id).order_by(func.sum(Transaction.amount).desc()).limit(1).all()
+
+        rollup_info = get_completed_rollup_summary(db, user_id)
         
         df = pd.DataFrame([(row.date, row.daily_revenue) for row in daily_sales], columns=['date', 'revenue'])
         avg_revenue = df['revenue'].mean()
@@ -61,25 +63,45 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
                     "type": "alert"
                 })
         
+        top_sku_val = None
+        top_sku_rev = 0.0
+        top_sku_sold = 0
         if product_sales:
             top_product = product_sales[0]
-            if top_product.product_sku and str(top_product.product_sku).lower() != 'unknown':
-                insights.append({
-                    "title": "Bestselling SKU Identified",
-                    "description": f"Product '{top_product.product_sku}' generated ${top_product.prod_revenue:,.2f} across {top_product.prod_sold} orders.",
-                    "type": "success"
-                })
+            top_sku_val = top_product.product_sku
+            top_sku_rev = float(top_product.prod_revenue or 0.0)
+            top_sku_sold = int(top_product.prod_sold or 0)
+        if rollup_info and float(rollup_info.get("top_sku_rev") or 0.0) >= top_sku_rev:
+            top_sku_val = rollup_info.get("top_sku")
+            top_sku_rev = float(rollup_info.get("top_sku_rev") or 0.0)
+            top_sku_sold = int(rollup_info.get("top_sku_orders") or 0)
+        if top_sku_val and str(top_sku_val).lower() != 'unknown':
+            insights.append({
+                "title": "Bestselling SKU Identified",
+                "description": f"Product '{top_sku_val}' generated ${top_sku_rev:,.2f} across {top_sku_sold:,} orders.",
+                "type": "success"
+            })
         
+        vip_id = None
+        vip_rev = 0.0
+        vip_orders = 0
         if customer_sales:
             vip = customer_sales[0]
-            if vip.customer_id and str(vip.customer_id) != '1':
-                total_rev = sum(c.cat_revenue for c in cat_sales) if cat_sales else 0.0
-                pct = (vip.cust_revenue / total_rev) * 100 if total_rev > 0 else 0
-                insights.append({
-                    "title": "VIP Customer Detected",
-                    "description": f"Customer ID #{vip.customer_id} spent ${vip.cust_revenue:,.2f} over {vip.cust_orders} orders (representing {pct:.1f}% of total revenue).",
-                    "type": "info"
-                })
+            vip_id = vip.customer_id
+            vip_rev = float(vip.cust_revenue or 0.0)
+            vip_orders = int(vip.cust_orders or 0)
+        if rollup_info and float(rollup_info.get("top_customer_rev") or 0.0) >= vip_rev:
+            vip_id = rollup_info.get("top_customer")
+            vip_rev = float(rollup_info.get("top_customer_rev") or 0.0)
+            vip_orders = int(rollup_info.get("top_customer_orders") or 0)
+        if vip_id and str(vip_id) not in ('1', 'BATCH'):
+            total_rev = sum(c.cat_revenue for c in cat_sales) if cat_sales else 0.0
+            pct = (vip_rev / total_rev) * 100 if total_rev > 0 else 0
+            insights.append({
+                "title": "VIP Customer Detected",
+                "description": f"Customer ID #{vip_id} spent ${vip_rev:,.2f} over {vip_orders:,} orders (representing {pct:.1f}% of total revenue).",
+                "type": "info"
+            })
             
         anomalies = df[df['revenue'] > (avg_revenue + (std_dev * 1.5))]
         if not anomalies.empty:

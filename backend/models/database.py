@@ -46,12 +46,11 @@ class Transaction(Base):
     __table_args__ = (
         Index("ix_transactions_user_date", "user_id", "date"),
         Index("ix_transactions_user_cat", "user_id", "category"),
-        Index("ix_transactions_user_file", "user_id", "file_id"),
         Index("ix_transactions_user_id_desc", "user_id", "id"),
     )
     
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, index=True)
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer)
     file_id = Column(Integer, nullable=True, index=True)
     
     # Core Dashboard Columns
@@ -61,13 +60,14 @@ class Transaction(Base):
     product_sku = Column(String, default="UNKNOWN")
     customer_id = Column(String, default="1")
 
-    # Scalable Numeric Columns (enable instant SQL aggregation on 1M+ rows without JSON scans)
+    # Scalable Numeric Columns (enable instant SQL aggregation without JSON scans)
     cost_amount = Column(Float, nullable=True)
     net_profit_amount = Column(Float, nullable=True)
     units_sold = Column(Integer, nullable=True)
     stock_remaining = Column(Integer, nullable=True)
+    record_count = Column(Integer, default=1, nullable=False)
     
-    # The Schemaless Hybrid Column (populated for smaller datasets; compact/null for bulk 1M+ uploads)
+    # The Schemaless Hybrid Column (populated on small files & representative samples)
     raw_data = Column(JSON, nullable=True) 
 
 class FileRecord(Base):
@@ -79,6 +79,7 @@ class FileRecord(Base):
     status = Column(String, default="completed")
     error_message = Column(String, nullable=True)
     rows_loaded = Column(Integer, default=0)
+    summary_meta = Column(JSON, nullable=True)
 
 class EmailOTP(Base):
     __tablename__ = "email_otps"
@@ -139,6 +140,8 @@ try:
                 conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN error_message TEXT")
             if "rows_loaded" not in file_cols:
                 conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN rows_loaded INTEGER DEFAULT 0")
+            if "summary_meta" not in file_cols:
+                conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN summary_meta JSON")
             tx_cols = [r[1] for r in conn.exec_driver_sql("PRAGMA table_info(transactions)").fetchall()]
             if "cost_amount" not in tx_cols:
                 conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN cost_amount FLOAT")
@@ -148,19 +151,27 @@ try:
                 conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN units_sold INTEGER")
             if "stock_remaining" not in tx_cols:
                 conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN stock_remaining INTEGER")
+            if "record_count" not in tx_cols:
+                conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN record_count INTEGER DEFAULT 1 NOT NULL")
         else:
             conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()")
             conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR")
             conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS company VARCHAR")
             conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN IF NOT EXISTS error_message VARCHAR")
             conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN IF NOT EXISTS rows_loaded INTEGER DEFAULT 0")
+            conn.exec_driver_sql("ALTER TABLE file_records ADD COLUMN IF NOT EXISTS summary_meta JSON")
             conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS cost_amount DOUBLE PRECISION")
             conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS net_profit_amount DOUBLE PRECISION")
             conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS units_sold INTEGER")
             conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS stock_remaining INTEGER")
+            conn.exec_driver_sql("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS record_count INTEGER DEFAULT 1 NOT NULL")
+        # Remove redundant standalone indexes (covered by pkey and composite indexes) to save storage & IO
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_transactions_id")
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_transactions_user_id")
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_transactions_user_file")
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_file_id ON transactions (file_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_date ON transactions (user_id, date)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_cat ON transactions (user_id, category)")
-        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_file ON transactions (user_id, file_id)")
         conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_transactions_user_id_desc ON transactions (user_id, id)")
 except Exception as e:
     print(f"Auto-migration notice: {e}")
@@ -180,6 +191,34 @@ def get_active_transaction_filter(db: Session, user_id: int):
         Transaction.user_id == user_id,
         or_(Transaction.file_id.is_(None), ~Transaction.file_id.in_(incomplete_ids)),
     )
+
+
+def get_completed_rollup_summary(db: Session, user_id: int) -> dict | None:
+    """Aggregates whole-file customer & SKU stats preserved during compact streaming ETL."""
+    files = (
+        db.query(FileRecord.summary_meta)
+        .filter(
+            FileRecord.user_id == user_id,
+            FileRecord.status == "completed",
+            FileRecord.summary_meta.isnot(None),
+        )
+        .all()
+    )
+    metas = [m[0] for m in files if isinstance(m[0], dict) and m[0].get("rolled_up")]
+    if not metas:
+        return None
+    total_unique_cust = sum(int(m.get("unique_customers") or 0) for m in metas)
+    top_cust_meta = max(metas, key=lambda m: float(m.get("top_customer_rev") or 0.0))
+    top_sku_meta = max(metas, key=lambda m: float(m.get("top_sku_rev") or 0.0))
+    return {
+        "unique_customers": total_unique_cust,
+        "top_customer": top_cust_meta.get("top_customer"),
+        "top_customer_rev": float(top_cust_meta.get("top_customer_rev") or 0.0),
+        "top_customer_orders": int(top_cust_meta.get("top_customer_orders") or 0),
+        "top_sku": top_sku_meta.get("top_sku"),
+        "top_sku_rev": float(top_sku_meta.get("top_sku_rev") or 0.0),
+        "top_sku_orders": int(top_sku_meta.get("top_sku_orders") or 0),
+    }
 
 
 def get_db():

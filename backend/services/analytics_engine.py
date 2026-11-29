@@ -2,7 +2,7 @@ from datetime import datetime
 import pandas as pd
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from models.database import Transaction, get_active_transaction_filter
+from models.database import Transaction, get_active_transaction_filter, get_completed_rollup_summary
 from services.etl_service import parse_numeric
 
 
@@ -65,12 +65,14 @@ def get_overview_data(db: Session, user_id: int):
 
             total_rev = float(df["revenue"].sum())
 
-            unique_customers = (
+            rollup_info = get_completed_rollup_summary(db, user_id)
+            sql_unique_customers = (
                 db.query(func.count(func.distinct(Transaction.customer_id)))
-                .filter(tx_filter)
+                .filter(tx_filter, Transaction.customer_id != "BATCH")
                 .scalar()
-                or 1
+                or 0
             )
+            unique_customers = max(1, int(sql_unique_customers) + (int(rollup_info["unique_customers"]) if rollup_info else 0))
             clv = float(total_rev / unique_customers)
 
             max_date = df["date"].max()

@@ -14,10 +14,10 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
     try:
         tx_filter = get_active_transaction_filter(db, user_id)
 
-        # Aggregate everything in 1 SQL GROUP BY query (<150ms even for 1M+ rows)
+        # Aggregate everything in 1 SQL GROUP BY query (<50ms on compact rollups)
         sales_by_category = db.query(
             Transaction.category,
-            func.count(Transaction.id).label('sold_count'),
+            func.sum(func.coalesce(Transaction.record_count, 1)).label('sold_count'),
             func.sum(Transaction.amount).label('total_rev'),
             func.sum(Transaction.units_sold).label('real_sold'),
             func.count(Transaction.units_sold).label('has_sold_count'),

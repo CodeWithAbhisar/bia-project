@@ -30,7 +30,7 @@ def chat_with_assistant(
 ):
     try:
         tx_filter = get_active_transaction_filter(db, user_id)
-        total_rows = db.query(func.count(Transaction.id)).filter(tx_filter).scalar() or 0
+        total_rows = db.query(func.sum(func.coalesce(Transaction.record_count, 1))).filter(tx_filter).scalar() or 0
 
         if total_rows == 0:
             data_context = "No transaction data has been uploaded yet."

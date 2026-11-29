@@ -9,7 +9,7 @@ import os
 import requests
 import re
 
-from models.database import get_db, Transaction, AlertNotification, FileRecord, IntegrationSetting, get_active_transaction_filter
+from models.database import get_db, Transaction, AlertNotification, FileRecord, IntegrationSetting, get_active_transaction_filter, get_completed_rollup_summary
 from api.auth import get_current_user_id
 
 router = APIRouter(prefix="/api/bam", tags=["bam"])
@@ -63,7 +63,7 @@ def get_bam_live_status(
     tx_filter = get_active_transaction_filter(db, user_id)
 
     agg = db.query(
-        func.count(Transaction.id),
+        func.sum(func.coalesce(Transaction.record_count, 1)),
         func.sum(Transaction.amount),
     ).filter(tx_filter).first()
     total_tx_count = int(agg[0] or 0) if agg else 0
@@ -576,7 +576,7 @@ def get_drilldown_analysis(
         query = query.filter(Transaction.date == date)
 
     agg = query.with_entities(
-        func.count(Transaction.id),
+        func.sum(func.coalesce(Transaction.record_count, 1)),
         func.sum(Transaction.amount),
     ).first()
     total_records = int(agg[0] or 0) if agg else 0
@@ -596,17 +596,28 @@ def get_drilldown_analysis(
 
     top_sku_row = query.with_entities(
         Transaction.product_sku,
-        func.count(Transaction.id).label("cnt"),
-    ).group_by(Transaction.product_sku).order_by(desc(func.count(Transaction.id))).first()
+        func.sum(func.coalesce(Transaction.record_count, 1)).label("cnt"),
+    ).group_by(Transaction.product_sku).order_by(desc(func.sum(func.coalesce(Transaction.record_count, 1)))).first()
     top_sku = (top_sku_row[0] or "UNKNOWN") if top_sku_row else "N/A"
     top_sku_count = int(top_sku_row[1] or 0) if top_sku_row else 0
 
     top_cust_row = query.with_entities(
         Transaction.customer_id,
         func.sum(Transaction.amount).label("cust_rev"),
-    ).group_by(Transaction.customer_id).order_by(desc(func.sum(Transaction.amount))).first()
+    ).filter(Transaction.customer_id != "BATCH").group_by(Transaction.customer_id).order_by(desc(func.sum(Transaction.amount))).first()
     top_cust = (top_cust_row[0] or "1") if top_cust_row else "N/A"
     top_cust_rev = float(top_cust_row[1] or 0.0) if top_cust_row else 0.0
+
+    if (not category or category.lower() == "all") and not date:
+        rollup_info = get_completed_rollup_summary(db, user_id)
+        if rollup_info:
+            if float(rollup_info.get("top_sku_rev") or 0.0) > 0:
+                top_sku = rollup_info.get("top_sku") or top_sku
+                top_sku_count = max(top_sku_count, int(rollup_info.get("top_sku_orders") or 0))
+            if float(rollup_info.get("top_customer_rev") or 0.0) >= top_cust_rev:
+                top_cust = rollup_info.get("top_customer") or top_cust
+                top_cust_rev = float(rollup_info.get("top_customer_rev") or 0.0)
+
     top_cust_share = round((top_cust_rev / total_rev) * 100, 1) if total_rev > 0 else 0
 
     root_cause_points = [
@@ -657,7 +668,7 @@ def get_bam_scorecards(
     tx_filter = get_active_transaction_filter(db, user_id)
 
     agg = db.query(
-        func.count(Transaction.id),
+        func.sum(func.coalesce(Transaction.record_count, 1)),
         func.sum(Transaction.amount),
     ).filter(tx_filter).first()
     total_tx_count = int(agg[0] or 0) if agg else 0

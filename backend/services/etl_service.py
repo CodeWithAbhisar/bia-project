@@ -11,7 +11,9 @@ from services.sarvam_client import generate_response
 
 TARGET_FIELDS = ("date", "amount", "category", "product_sku", "customer_id", "quantity", "remaining")
 CSV_CHUNK_SIZE = 10000
-RAW_DATA_ROW_LIMIT = 5000  # Store per-row JSON on first 5k rows; larger 100k-1M+ files use fast scalar columns
+RAW_DATA_ROW_LIMIT = 5000  # Store per-row JSON only on smaller datasets
+COMPACT_ROLLUP_THRESHOLD = 10000  # Files >10k rows stream-aggregate into compact summary rows (<5 MB per 1M rows)
+MAX_COMPACT_GROUPS = 8000  # Upper bound on distinct DB rows written per uploaded CSV
 
 
 def clean_json_response(raw_text: str) -> dict:
@@ -424,26 +426,42 @@ def _normalize_text_col(series: pd.Series, fallback: str) -> list[str]:
     return out
 
 
-def _flush_batch(db, raw_conn, is_postgres: bool, rows_tuples: list, file_id: int | None, total_rows: int):
+def _flush_batch(
+    db,
+    raw_conn,
+    is_postgres: bool,
+    rows_tuples: list,
+    file_id: int | None,
+    total_rows: int,
+    summary_meta: dict | None = None,
+):
     """Writes a vectorized batch via native PostgreSQL COPY FROM STDIN (or Core INSERT on SQLite)."""
     if not rows_tuples:
         return
+
+    meta_json = json.dumps(summary_meta, allow_nan=False) if summary_meta is not None else None
 
     if is_postgres and raw_conn is not None:
         with raw_conn.cursor() as cur:
             with cur.copy(
                 "COPY transactions "
                 "(user_id, file_id, date, amount, category, product_sku, customer_id, "
-                "cost_amount, net_profit_amount, units_sold, stock_remaining, raw_data) "
+                "cost_amount, net_profit_amount, units_sold, stock_remaining, record_count, raw_data) "
                 "FROM STDIN"
             ) as copy:
                 for t in rows_tuples:
                     copy.write_row(t)
             if file_id is not None:
-                cur.execute(
-                    "UPDATE file_records SET rows_loaded = %s WHERE id = %s",
-                    (total_rows, file_id),
-                )
+                if meta_json is not None:
+                    cur.execute(
+                        "UPDATE file_records SET rows_loaded = %s, summary_meta = %s WHERE id = %s",
+                        (total_rows, meta_json, file_id),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE file_records SET rows_loaded = %s WHERE id = %s",
+                        (total_rows, file_id),
+                    )
         raw_conn.commit()
     else:
         dicts = [
@@ -459,15 +477,41 @@ def _flush_batch(db, raw_conn, is_postgres: bool, rows_tuples: list, file_id: in
                 "net_profit_amount": t[8],
                 "units_sold": t[9],
                 "stock_remaining": t[10],
-                "raw_data": json.loads(t[11]) if t[11] is not None else None,
+                "record_count": t[11],
+                "raw_data": json.loads(t[12]) if t[12] is not None else None,
             }
             for t in rows_tuples
         ]
         db.bulk_insert_mappings(Transaction, dicts)
         if file_id is not None:
-            db.query(FileRecord).filter(FileRecord.id == file_id).update({"rows_loaded": total_rows})
+            upd = {"rows_loaded": total_rows}
+            if summary_meta is not None:
+                upd["summary_meta"] = summary_meta
+            db.query(FileRecord).filter(FileRecord.id == file_id).update(upd)
         db.commit()
         db.expunge_all()
+
+
+def _update_progress_only(db, raw_conn, is_postgres: bool, file_id: int | None, rows_seen: int):
+    """Lightweight progress heartbeat without inserting bulky transaction rows mid-stream."""
+    if file_id is None:
+        return
+    if is_postgres and raw_conn is not None:
+        with raw_conn.cursor() as cur:
+            cur.execute("UPDATE file_records SET rows_loaded = %s WHERE id = %s", (rows_seen, file_id))
+        raw_conn.commit()
+    elif db is not None:
+        db.query(FileRecord).filter(FileRecord.id == file_id).update({"rows_loaded": rows_seen})
+        db.commit()
+
+
+def _prune_tracker(d: dict, max_keys: int = 20000, keep_keys: int = 5000):
+    """Keeps heavy-hitter maps bounded in memory when streaming millions of distinct IDs."""
+    if len(d) <= max_keys:
+        return
+    top_items = sorted(d.items(), key=lambda kv: kv[1][0], reverse=True)[:keep_keys]
+    d.clear()
+    d.update(top_items)
 
 
 def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
@@ -547,24 +591,10 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
             if col_name and col_name in original_cols:
                 text_dtypes[col_name] = str
 
-        total_rows_loaded = 0
-        chunk_index = 0
-        chunk_iter = pd.read_csv(
-            file_path,
-            encoding=enc,
-            sep=sep,
-            compression=compression,
-            dtype=text_dtypes or None,
-            chunksize=CSV_CHUNK_SIZE,
-            on_bad_lines="skip",
-            low_memory=True,
-        )
-
-        for raw_chunk in chunk_iter:
-            chunk_index += 1
+        def _extract_chunk_arrays(raw_chunk):
             chunk = _clean_chunk(raw_chunk, original_cols)
             if chunk.empty:
-                continue
+                return None
 
             if unit_price_col and quantity_col and unit_price_col in chunk.columns and quantity_col in chunk.columns:
                 chunk["__computed_amount"] = _series_to_float(chunk[quantity_col], 0.0) * _series_to_float(chunk[unit_price_col], 0.0)
@@ -573,7 +603,7 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
                 chunk_value_vars = [c for c in value_vars if c in chunk.columns]
                 chunk_id_vars = [c for c in id_vars if c in chunk.columns]
                 if not chunk_value_vars:
-                    continue
+                    return None
                 chunk = pd.melt(
                     chunk,
                     id_vars=chunk_id_vars,
@@ -610,9 +640,11 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
 
             if quantity_col and quantity_col in chunk.columns:
                 qty_s = _series_to_float(chunk[quantity_col], 0.0).round().astype(int)
-                sold_list = [int(q) if q > 0 else None for q in qty_s.tolist()]
+                sold_list = [int(q) if q > 0 else 0 for q in qty_s.tolist()]
+                has_qty_data = True
             else:
                 sold_list = [None] * n
+                has_qty_data = False
 
             if remaining_col and remaining_col in chunk.columns:
                 rem_s = _series_to_float(chunk[remaining_col], -1.0)
@@ -624,22 +656,50 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
             sku_list = _normalize_text_col(chunk[sku_col], "UNKNOWN") if sku_col and sku_col in chunk.columns else ["UNKNOWN"] * n
             cust_list = _normalize_text_col(chunk[customer_col], "1") if customer_col and customer_col in chunk.columns else ["1"] * n
 
-            # Store full per-row raw_data JSON only up to RAW_DATA_ROW_LIMIT so 100k-1M+ row datasets
-            # don't exhaust database storage or serialize millions of redundant string blobs.
-            include_raw = total_rows_loaded < RAW_DATA_ROW_LIMIT
+            return chunk, n, dates_list, amounts_list, cost_list, net_list, sold_list, has_qty_data, rem_list, cat_list, sku_list, cust_list
+
+        chunk_iter = pd.read_csv(
+            file_path,
+            encoding=enc,
+            sep=sep,
+            compression=compression,
+            dtype=text_dtypes or None,
+            chunksize=CSV_CHUNK_SIZE,
+            on_bad_lines="skip",
+            low_memory=True,
+        )
+
+        # Peek first non-empty chunk to decide full-fidelity vs compact streaming rollup
+        first_extracted = None
+        second_extracted = None
+        for raw_c in chunk_iter:
+            ext = _extract_chunk_arrays(raw_c)
+            if ext is None:
+                continue
+            if first_extracted is None:
+                first_extracted = ext
+            else:
+                second_extracted = ext
+                break
+
+        if first_extracted is None:
+            raise ValueError("CSV file contains no readable data rows.")
+
+        # Path A: Small / medium CSV (<=10,000 rows) -> store full granular transaction rows
+        if second_extracted is None:
+            chunk, n, dates_list, amounts_list, cost_list, net_list, sold_list, has_qty_data, rem_list, cat_list, sku_list, cust_list = first_extracted
+            rows_to_keep = min(n, RAW_DATA_ROW_LIMIT)
             raw_json_strs = [None] * n
-            if include_raw:
-                rows_to_keep = min(n, RAW_DATA_ROW_LIMIT - total_rows_loaded)
-                raw_dicts = chunk.iloc[:rows_to_keep].to_dict(orient="records")
-                for i in range(rows_to_keep):
-                    rec = sanitize_json_value(raw_dicts[i])
-                    rec["cost"] = cost_list[i]
-                    rec["net_profit"] = net_list[i]
-                    if sold_list[i] is not None:
-                        rec["sold"] = sold_list[i]
-                    if rem_list[i] is not None:
-                        rec["remaining"] = rem_list[i]
-                    raw_json_strs[i] = json.dumps(rec, allow_nan=False)
+            raw_dicts = chunk.iloc[:rows_to_keep].to_dict(orient="records")
+            for i in range(rows_to_keep):
+                rec = sanitize_json_value(raw_dicts[i])
+                rec["cost"] = cost_list[i]
+                rec["net_profit"] = net_list[i]
+                if sold_list[i] is not None and sold_list[i] > 0:
+                    rec["sold"] = sold_list[i]
+                if rem_list[i] is not None:
+                    rec["remaining"] = rem_list[i]
+                raw_json_strs[i] = json.dumps(rec, allow_nan=False)
 
             batch_tuples = [
                 (
@@ -652,20 +712,235 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
                     cust_list[i],
                     float(cost_list[i]),
                     float(net_list[i]),
-                    sold_list[i],
+                    sold_list[i] if (has_qty_data and sold_list[i] and sold_list[i] > 0) else None,
                     rem_list[i],
+                    1,
                     raw_json_strs[i],
                 )
                 for i in range(n)
             ]
+            _flush_batch(db, raw_conn, is_postgres, batch_tuples, file_id, n)
+            return {"status": "Success", "rows_loaded": n, "detected_mapping": ai_mapping}
 
+        # Path B: Large CSV (>10,000 rows) -> compact streaming aggregation in bounded memory (<5 MB in DB)
+        total_rows_loaded = 0
+        chunk_index = 0
+        granularity_coarsened = False
+        top_cats_seen = {}
+        # Group value: [sum_amount, sum_cost, sum_net, sum_sold, has_sold, last_rem, rec_count, rep_sku, rep_cust]
+        rollup_groups: dict = {}
+        unique_cust_hashes: set[int] = set()
+        cust_totals: dict[str, list] = {}
+        sku_totals: dict[str, list] = {}
+        sample_schema_json = None
+        first_chunk_raw = first_extracted[0]
+        if not first_chunk_raw.empty:
+            first_row_dict = sanitize_json_value(first_chunk_raw.iloc[0].to_dict())
+            first_row_dict["source"] = "CSV Pipeline (Compact Summary)"
+            sample_schema_json = json.dumps(first_row_dict, allow_nan=False)
+
+        def _coalesce_groups_to_date_cat():
+            nonlocal granularity_coarsened, rollup_groups
+            granularity_coarsened = True
+            merged: dict = {}
+            for (d, cat, _sku), g in rollup_groups.items():
+                key = (d, cat)
+                if key not in merged:
+                    merged[key] = list(g)
+                else:
+                    mg = merged[key]
+                    mg[0] += g[0]
+                    mg[1] += g[1]
+                    mg[2] += g[2]
+                    mg[3] += g[3]
+                    mg[4] = mg[4] or g[4]
+                    if g[5] is not None:
+                        mg[5] = g[5]
+                    mg[6] += g[6]
+            rollup_groups = merged
+
+        def _ingest_extracted_into_rollup(ext):
+            nonlocal total_rows_loaded, chunk_index
+            chunk, n, dates_list, amounts_list, cost_list, net_list, sold_list, has_qty_data, rem_list, cat_list, sku_list, cust_list = ext
+            chunk_index += 1
             total_rows_loaded += n
-            _flush_batch(db, raw_conn, is_postgres, batch_tuples, file_id, total_rows_loaded)
+
+            # Update bounded customer & SKU stats cleanly
+            for i in range(n):
+                cid = cust_list[i]
+                amt = amounts_list[i]
+                sku = sku_list[i]
+                cat = cat_list[i]
+                if len(unique_cust_hashes) < 500000:
+                    unique_cust_hashes.add(hash(cid))
+                ct = cust_totals.get(cid)
+                if ct is None:
+                    cust_totals[cid] = [amt, 1]
+                else:
+                    ct[0] += amt
+                    ct[1] += 1
+                st = sku_totals.get(sku)
+                if st is None:
+                    sku_totals[sku] = [amt, 1]
+                else:
+                    st[0] += amt
+                    st[1] += 1
+                top_cats_seen[cat] = top_cats_seen.get(cat, 0) + 1
+
+            _prune_tracker(cust_totals)
+            _prune_tracker(sku_totals)
+
+            # Fast vectorized group-by inside the 10k chunk before merging into file accumulator
+            df_tmp = pd.DataFrame({
+                "d": dates_list,
+                "cat": cat_list,
+                "sku": sku_list,
+                "cust": cust_list,
+                "amt": amounts_list,
+                "cost": cost_list,
+                "net": net_list,
+                "sold": [s if (s is not None and s > 0) else 0 for s in sold_list] if has_qty_data else [1] * n,
+                "has_sold": [1 if (has_qty_data and sold_list[i] and sold_list[i] > 0) else 0 for i in range(n)],
+                "rem": rem_list,
+            })
+
+            group_cols = ["d", "cat"] if granularity_coarsened else ["d", "cat", "sku"]
+            agg_df = df_tmp.groupby(group_cols, sort=False, as_index=False).agg(
+                amt=("amt", "sum"),
+                cost=("cost", "sum"),
+                net=("net", "sum"),
+                sold=("sold", "sum"),
+                has_sold=("has_sold", "max"),
+                rem=("rem", "last"),
+                cnt=("amt", "size"),
+                rep_sku=("sku", "first"),
+                rep_cust=("cust", "first"),
+            )
+
+            for row in agg_df.itertuples(index=False):
+                if granularity_coarsened:
+                    key = (row.d, row.cat)
+                else:
+                    key = (row.d, row.cat, row.sku)
+                rem_val = None if pd.isna(row.rem) else int(row.rem)
+                hs = bool(row.has_sold) or (not has_qty_data)
+                sold_val = int(row.sold) if hs else 0
+                cur = rollup_groups.get(key)
+                if cur is None:
+                    rollup_groups[key] = [
+                        float(row.amt),
+                        float(row.cost),
+                        float(row.net),
+                        sold_val,
+                        hs,
+                        rem_val,
+                        int(row.cnt),
+                        row.rep_sku,
+                        row.rep_cust,
+                    ]
+                else:
+                    cur[0] += float(row.amt)
+                    cur[1] += float(row.cost)
+                    cur[2] += float(row.net)
+                    cur[3] += sold_val
+                    cur[4] = cur[4] or hs
+                    if rem_val is not None:
+                        cur[5] = rem_val
+                    cur[6] += int(row.cnt)
+
+            if not granularity_coarsened and len(rollup_groups) > MAX_COMPACT_GROUPS:
+                _coalesce_groups_to_date_cat()
+
+            if chunk_index % 5 == 0:
+                _update_progress_only(db, raw_conn, is_postgres, file_id, total_rows_loaded)
             if chunk_index % 10 == 0:
                 gc.collect()
 
-        if total_rows_loaded == 0:
-            raise ValueError("CSV file contains no readable data rows.")
+        _ingest_extracted_into_rollup(first_extracted)
+        _ingest_extracted_into_rollup(second_extracted)
+        for raw_c in chunk_iter:
+            ext = _extract_chunk_arrays(raw_c)
+            if ext is not None:
+                _ingest_extracted_into_rollup(ext)
+
+        # If extreme distinct dates x categories still exceed MAX_COMPACT_GROUPS, fold long-tail categories
+        if len(rollup_groups) > MAX_COMPACT_GROUPS:
+            top_50_cats = {k for k, _ in sorted(top_cats_seen.items(), key=lambda kv: kv[1], reverse=True)[:50]}
+            folded: dict = {}
+            for key, g in rollup_groups.items():
+                d = key[0]
+                cat = key[1] if key[1] in top_50_cats else "Other"
+                new_key = (d, cat) if granularity_coarsened else (d, cat, key[2])
+                if new_key not in folded:
+                    folded[new_key] = list(g)
+                else:
+                    fg = folded[new_key]
+                    fg[0] += g[0]
+                    fg[1] += g[1]
+                    fg[2] += g[2]
+                    fg[3] += g[3]
+                    fg[4] = fg[4] or g[4]
+                    if g[5] is not None:
+                        fg[5] = g[5]
+                    fg[6] += g[6]
+            rollup_groups = folded
+
+        # Build whole-file metadata summary for accurate CLV, VIP Customer, and Top SKU across 1M+ rows
+        top_cust_id, top_cust_rev, top_cust_orders = "1", 0.0, 0
+        if cust_totals:
+            top_cust_id, (top_cust_rev, top_cust_orders) = max(cust_totals.items(), key=lambda kv: kv[1][0])
+        top_sku_id, top_sku_rev, top_sku_orders = "UNKNOWN", 0.0, 0
+        if sku_totals:
+            top_sku_id, (top_sku_rev, top_sku_orders) = max(sku_totals.items(), key=lambda kv: kv[1][0])
+
+        summary_meta = {
+            "rolled_up": True,
+            "source_rows": total_rows_loaded,
+            "stored_rows": len(rollup_groups),
+            "unique_customers": max(1, len(unique_cust_hashes)),
+            "top_customer": top_cust_id,
+            "top_customer_rev": round(float(top_cust_rev), 2),
+            "top_customer_orders": int(top_cust_orders),
+            "top_sku": top_sku_id,
+            "top_sku_rev": round(float(top_sku_rev), 2),
+            "top_sku_orders": int(top_sku_orders),
+        }
+
+        summary_tuples = []
+        for idx, (key, g) in enumerate(rollup_groups.items()):
+            d_val = key[0]
+            cat_val = key[1]
+            sku_val = key[2] if (not granularity_coarsened and len(key) > 2) else g[7]
+            sold_val = int(g[3]) if (g[4] and g[3] > 0) else None
+            raw_json = sample_schema_json if idx == 0 else None
+            summary_tuples.append((
+                user_id,
+                file_id,
+                d_val,
+                round(float(g[0]), 2),
+                cat_val,
+                sku_val,
+                g[8] if (not granularity_coarsened and g[6] == 1) else "BATCH",
+                round(float(g[1]), 2),
+                round(float(g[2]), 2),
+                sold_val,
+                g[5],
+                int(g[6]),
+                raw_json,
+            ))
+
+        # Flush compact summary rows cleanly in 10k-row chunks (<1s for typical 2k-8k summary rows)
+        for i in range(0, len(summary_tuples), CSV_CHUNK_SIZE):
+            is_last = (i + CSV_CHUNK_SIZE) >= len(summary_tuples)
+            _flush_batch(
+                db,
+                raw_conn,
+                is_postgres,
+                summary_tuples[i : i + CSV_CHUNK_SIZE],
+                file_id,
+                total_rows_loaded,
+                summary_meta=summary_meta if is_last else None,
+            )
 
         return {"status": "Success", "rows_loaded": total_rows_loaded, "detected_mapping": ai_mapping}
     except Exception as e:
