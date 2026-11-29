@@ -1823,13 +1823,13 @@ export default function App() {
 
               {/* Alerts Dropdown Modal */}
               {isAlertsOpen && (
-                <div className="absolute right-0 mt-3 w-80 sm:w-96 bg-white/95 backdrop-blur-2xl border border-gray-200 rounded-3xl shadow-[0_20px_50px_rgba(0,0,0,0.15)] p-5 z-50 animate-in fade-in slide-in-from-top-3 duration-200">
-                  <div className="flex items-center justify-between pb-3 mb-3 border-b border-gray-100">
+                <div className="absolute right-0 mt-3 w-80 sm:w-96 bg-white/95 backdrop-blur-2xl border border-[#EBE5DB] rounded-3xl shadow-[0_20px_50px_rgba(10,22,40,0.14)] p-5 z-50 animate-in fade-in slide-in-from-top-3 duration-200">
+                  <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#EBE5DB]">
                     <div className="flex items-center gap-2">
-                      <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg">
+                      <div className="p-1.5 bg-[#FAF7F2] border border-[#DDD5C9] text-[#8A6A34] rounded-lg">
                         <ShieldAlert size={16} />
                       </div>
-                      <h4 className="font-extrabold text-gray-900 text-sm">AI Business Alerts</h4>
+                      <h4 className="font-extrabold text-[#111827] text-sm">AI Business Alerts</h4>
                       {unreadAlertCount > 0 && (
                         <span className="px-2 py-0.5 bg-rose-100 text-rose-700 text-[10px] font-bold rounded-full">
                           {unreadAlertCount} unread
@@ -1839,7 +1839,7 @@ export default function App() {
                     {unreadAlertCount > 0 && (
                       <button 
                         onClick={handleMarkAllAlertsRead} 
-                        className="text-xs font-semibold text-blue-600 hover:text-blue-700 transition-colors"
+                        className="text-xs font-semibold text-[#8A6A34] hover:text-[#5C451C] transition-colors cursor-pointer"
                       >
                         Mark all read
                       </button>
@@ -2894,19 +2894,19 @@ export default function App() {
             </div>
 
             <div className="flex gap-2 mb-6 overflow-x-auto pb-2">
-              <button onClick={() => setInsightFilter("all")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors ${insightFilter === 'all' ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20' : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-sm'}`}>All ({insightCounts.total})</button>
-              <button onClick={() => setInsightFilter("alert")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors ${insightFilter === 'alert' ? 'bg-amber-500 text-white shadow-md shadow-amber-500/20' : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-sm'}`}>Alerts ({insightCounts.alert})</button>
-              <button onClick={() => setInsightFilter("success")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors ${insightFilter === 'success' ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20' : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-sm'}`}>Success ({insightCounts.success})</button>
-              <button onClick={() => setInsightFilter("info")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors ${insightFilter === 'info' ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20' : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-sm'}`}>Info ({insightCounts.info})</button>
+              <button onClick={() => setInsightFilter("all")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${insightFilter === 'all' ? 'bg-[#0A1628] text-[#F5EAD4] shadow-md' : 'bg-white text-stone-700 border border-[#DDD5C9] hover:text-[#0A1628] hover:bg-[#F5EFE6] shadow-xs'}`}>All ({insightCounts.total})</button>
+              <button onClick={() => setInsightFilter("alert")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${insightFilter === 'alert' ? 'bg-amber-600 text-white shadow-md' : 'bg-white text-stone-700 border border-[#DDD5C9] hover:text-[#0A1628] hover:bg-[#F5EFE6] shadow-xs'}`}>Alerts ({insightCounts.alert})</button>
+              <button onClick={() => setInsightFilter("success")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${insightFilter === 'success' ? 'bg-[#1E7745] text-white shadow-md' : 'bg-white text-stone-700 border border-[#DDD5C9] hover:text-[#0A1628] hover:bg-[#F5EFE6] shadow-xs'}`}>Success ({insightCounts.success})</button>
+              <button onClick={() => setInsightFilter("info")} className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${insightFilter === 'info' ? 'bg-[#8A6A34] text-white shadow-md' : 'bg-white text-stone-700 border border-[#DDD5C9] hover:text-[#0A1628] hover:bg-[#F5EFE6] shadow-xs'}`}>Info ({insightCounts.info})</button>
             </div>
             
             {!hasAnyData || visibleInsights.length === 0 ? (
-              <div className="bg-white border rounded-xl p-12 text-center text-gray-500 shadow-sm">
-                <Bell className="mx-auto mb-4 text-gray-300" size={48} />
-                <h3 className="text-lg font-semibold text-gray-700">No insights found</h3>
+              <div className="bg-white border border-[#EBE5DB] rounded-2xl p-12 text-center text-[#7A746B] shadow-xs">
+                <Bell className="mx-auto mb-4 text-[#C5A880]" size={48} />
+                <h3 className="text-lg font-semibold text-[#111827]">No insights found</h3>
                 <p>Upload a transaction dataset or connect your store channels to generate executive AI observations.</p>
                 {(searchQuery || insightFilter !== 'all') && (
-                  <button onClick={() => { setSearchQuery(''); setInsightFilter('all'); }} className="mt-4 text-blue-600 hover:underline">Clear filters</button>
+                  <button onClick={() => { setSearchQuery(''); setInsightFilter('all'); }} className="mt-4 text-[#8A6A34] font-semibold hover:underline cursor-pointer">Clear filters</button>
                 )}
               </div>
             ) : (
@@ -2917,19 +2917,19 @@ export default function App() {
                   
                   if (insight.type === 'success') {
                     IconComponent = CheckCircle;
-                    borderStyle = "border-l-4 border-l-emerald-500 border-gray-200 hover:border-emerald-300";
-                    iconBg = "bg-emerald-50 text-emerald-600";
-                    titleColor = "text-emerald-800";
+                    borderStyle = "border-l-4 border-l-emerald-600 border-[#EBE5DB] hover:border-emerald-300";
+                    iconBg = "bg-[#EAF5EE] text-[#1E7745]";
+                    titleColor = "text-[#1B5E39]";
                   } else if (insight.type === 'alert') {
                     IconComponent = AlertTriangle;
-                    borderStyle = "border-l-4 border-l-amber-500 border-gray-200 hover:border-amber-300";
-                    iconBg = "bg-amber-50 text-amber-600";
-                    titleColor = "text-amber-800";
+                    borderStyle = "border-l-4 border-l-amber-500 border-[#EBE5DB] hover:border-amber-300";
+                    iconBg = "bg-amber-50 text-amber-700";
+                    titleColor = "text-amber-900";
                   } else {
                     IconComponent = Info;
-                    borderStyle = "border-l-4 border-l-blue-500 border-gray-200 hover:border-blue-300";
-                    iconBg = "bg-blue-50 text-blue-600";
-                    titleColor = "text-blue-800";
+                    borderStyle = "border-l-4 border-l-[#C5A880] border-[#EBE5DB] hover:border-[#C5A880]";
+                    iconBg = "bg-[#FAF7F2] text-[#8A6A34] border border-[#DDD5C9]";
+                    titleColor = "text-[#111827]";
                   }
 
                   return (
@@ -3013,14 +3013,14 @@ export default function App() {
                     <div key={i} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"} animate-in slide-in-from-bottom-2 duration-300`}>
                       <div className="flex items-end gap-3 max-w-[80%]">
                         {msg.role === "ai" && (
-                          <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center flex-shrink-0 mb-1">
-                            <Sparkles size={14} className="text-blue-600" />
+                          <div className="w-8 h-8 rounded-full bg-[#FAF7F2] border border-[#DDD5C9] flex items-center justify-center flex-shrink-0 mb-1">
+                            <Sparkles size={14} className="text-[#8A6A34]" />
                           </div>
                         )}
-                        <div className={`p-4 rounded-2xl shadow-sm text-[15px] leading-relaxed whitespace-pre-wrap ${
+                        <div className={`p-4 rounded-2xl shadow-xs text-[15px] leading-relaxed whitespace-pre-wrap ${
                           msg.role === "user" 
-                            ? "bg-blue-600 text-white rounded-br-sm" 
-                            : "bg-white border border-gray-100 text-gray-800 rounded-bl-sm"
+                            ? "bg-[#0A1628] text-[#F5EAD4] rounded-br-sm" 
+                            : "bg-white border border-[#EBE5DB] text-[#111827] rounded-bl-sm"
                         }`}>
                           {msg.role === "ai" && isChatLoading && i === chatLog.length - 1 && (
                             <div className="flex gap-1 items-center h-5 px-2">
@@ -3052,7 +3052,7 @@ export default function App() {
               <div ref={chatEndRef} />
             </div>
             
-            <div className="p-6 bg-white border-t border-gray-100">
+            <div className="p-6 bg-white border-t border-[#EBE5DB]">
               <div className="relative flex items-center">
                 <input 
                   id="copilot-chat-input"
@@ -3062,21 +3062,21 @@ export default function App() {
                   onKeyDown={(e) => e.key === "Enter" && handleSendMessage()} 
                   placeholder="Ask your AI business agent anything (pricing, sales growth, cashflow, operations)..."
                   disabled={isChatLoading || isChatStreaming}
-                  className="flex-1 pl-6 pr-16 py-4 bg-slate-50 border border-slate-200 rounded-full text-base text-slate-900 placeholder:text-slate-400 font-medium outline-none focus:bg-white focus:border-blue-600 focus:ring-4 focus:ring-blue-500/10 transition-all disabled:opacity-50" 
+                  className="flex-1 pl-6 pr-16 py-4 bg-[#FAF7F2] border border-[#DDD5C9] rounded-full text-base text-[#111827] placeholder:text-[#7A746B] font-medium outline-none focus:bg-white focus:border-[#C5A880] focus:ring-4 focus:ring-[#C5A880]/15 transition-all disabled:opacity-50" 
                 />
                 <button 
                   onClick={handleSendMessage} 
                   disabled={!chatInput.trim() || isChatLoading || isChatStreaming}
-                  className={`absolute right-2 p-3 rounded-full flex items-center justify-center transition-all ${
+                  className={`absolute right-2 p-3 rounded-full flex items-center justify-center transition-all cursor-pointer ${
                     (!chatInput.trim() || isChatLoading || isChatStreaming)
-                      ? "bg-gray-100 text-gray-400" 
-                      : "bg-blue-600 text-white shadow-md hover:bg-blue-700 hover:shadow-lg hover:-translate-y-0.5"
+                      ? "bg-[#F5EFE6] text-[#B7B0A5]" 
+                      : "bg-[#0A1628] text-[#C5A880] shadow-md hover:bg-[#15253F] hover:shadow-lg hover:-translate-y-0.5"
                   }`}
                 >
                   <Send size={18} className="ml-1" />
                 </button>
               </div>
-              <p className="text-center text-xs text-gray-400 mt-4">BIA AI Business Agent grounds real-time store data with executive business strategy and operational intelligence.</p>
+              <p className="text-center text-xs text-[#7A746B] mt-4">BIA AI Business Agent grounds real-time store data with executive business strategy and operational intelligence.</p>
             </div>
           </div>
         )}
@@ -4035,27 +4035,23 @@ export default function App() {
 
         {/* Modal for Connecting Shopify / Stripe / Square */}
         {activeConnectModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
-            <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl border border-gray-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
-              <div className="p-6 border-b border-gray-100 flex items-center justify-between bg-gradient-to-r from-slate-50 to-blue-50/50">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0A1628]/60 backdrop-blur-sm animate-in fade-in duration-200">
+            <div className="bg-white w-full max-w-lg rounded-3xl shadow-[0_24px_60px_rgba(10,22,40,0.22)] border border-[#EBE5DB] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+              <div className="p-6 border-b border-[#EBE5DB] flex items-center justify-between bg-gradient-to-r from-[#FAF7F2] to-[#F5EFE6]">
                 <div className="flex items-center gap-3">
-                  <div className={`p-2.5 rounded-2xl shadow-md ${
-                    activeConnectModal === 'shopify' ? 'bg-emerald-600 text-white' :
-                    activeConnectModal === 'stripe' ? 'bg-indigo-600 text-white' :
-                    'bg-blue-600 text-white'
-                  }`}>
+                  <div className="p-2.5 rounded-2xl shadow-sm bg-[#0A1628] text-[#C5A880] border border-[#233550]">
                     {activeConnectModal === 'shopify' ? '🛍️' : activeConnectModal === 'stripe' ? '💳' : '📟'}
                   </div>
                   <div>
-                    <h3 className="text-lg font-bold text-gray-900">
+                    <h3 className="text-lg font-serif font-extrabold text-[#111827]">
                       Connect {activeConnectModal === 'shopify' ? 'Shopify Store' : activeConnectModal === 'stripe' ? 'Stripe Payments' : 'Square POS'}
                     </h3>
-                    <p className="text-xs text-gray-500">Configure your channel credentials to enable real-time order syncing.</p>
+                    <p className="text-xs text-[#7A746B]">Configure your channel credentials to enable real-time order syncing.</p>
                   </div>
                 </div>
                 <button
                   onClick={() => { setActiveConnectModal(null); setIntegrationError(""); }}
-                  className="p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+                  className="p-2 text-[#7A746B] hover:text-[#111827] hover:bg-white rounded-xl transition-colors cursor-pointer"
                 >
                   <X size={18} />
                 </button>
@@ -4151,31 +4147,27 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="flex items-center justify-end gap-3 pt-4 border-t border-gray-100">
+                <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#EBE5DB]">
                   <button
                     type="button"
                     onClick={() => { setActiveConnectModal(null); setIntegrationError(""); }}
-                    className="px-4 py-2.5 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-xl transition-all cursor-pointer"
+                    className="px-4 py-2.5 text-xs font-bold text-[#7A746B] hover:bg-[#FAF7F2] rounded-xl transition-all cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={isConnectingIntegration}
-                    className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-md transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
-                      activeConnectModal === 'shopify' ? 'bg-emerald-600 hover:bg-emerald-700' :
-                      activeConnectModal === 'stripe' ? 'bg-indigo-600 hover:bg-indigo-700' :
-                      'bg-blue-600 hover:bg-blue-700'
-                    }`}
+                    className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#0A1628] hover:bg-[#15253F] text-[#F5EAD4] border border-[#233550] shadow-md transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
                   >
                     {isConnectingIntegration ? (
                       <>
-                        <RefreshCw size={13} className="animate-spin" />
+                        <RefreshCw size={13} className="animate-spin text-[#C5A880]" />
                         Connecting...
                       </>
                     ) : (
                       <>
-                        <PlusCircle size={13} />
+                        <PlusCircle size={13} className="text-[#C5A880]" />
                         Save & Connect {activeConnectModal === 'shopify' ? 'Shopify' : activeConnectModal === 'stripe' ? 'Stripe' : 'Square'}
                       </>
                     )}
@@ -4188,44 +4180,44 @@ export default function App() {
 
         {/* BAM Feature 4: Interactive Drill-Down Analysis Drawer / Modal */}
         {isDrilldownOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
-            <div className="bg-white w-full max-w-4xl max-h-[85vh] rounded-3xl shadow-2xl border border-gray-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0A1628]/60 backdrop-blur-sm animate-in fade-in duration-200">
+            <div className="bg-white w-full max-w-4xl max-h-[85vh] rounded-3xl shadow-[0_24px_60px_rgba(10,22,40,0.25)] border border-[#EBE5DB] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
               
               {/* Modal Header */}
-              <div className="p-6 border-b border-gray-100 flex items-center justify-between bg-gradient-to-r from-slate-50 to-blue-50/50">
+              <div className="p-6 border-b border-[#EBE5DB] flex items-center justify-between bg-gradient-to-r from-[#FAF7F2] to-[#F5EFE6]">
                 <div className="flex items-center gap-3">
-                  <div className="p-2.5 bg-blue-600 text-white rounded-2xl shadow-md shadow-blue-500/20">
+                  <div className="p-2.5 bg-[#0A1628] text-[#C5A880] border border-[#233550] rounded-2xl shadow-sm">
                     <Eye size={22} />
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="text-xl font-extrabold text-gray-900">Drill-Down Root Cause Analysis</h3>
-                      <span className="px-2.5 py-0.5 bg-blue-100 text-blue-800 text-xs font-bold rounded-full">
+                      <h3 className="text-xl font-serif font-extrabold text-[#111827]">Drill-Down Root Cause Analysis</h3>
+                      <span className="px-2.5 py-0.5 bg-[#241E14] text-[#D4B98E] border border-[#544328] text-xs font-bold rounded-full">
                         {drilldownCategory === "all" ? "All Categories" : drilldownCategory}
                       </span>
                     </div>
-                    <p className="text-xs text-gray-500 mt-0.5">Deep granular inspection of underlying transactions & business drivers</p>
+                    <p className="text-xs text-[#7A746B] mt-0.5">Deep granular inspection of underlying transactions & business drivers</p>
                   </div>
                 </div>
                 <button 
                   onClick={() => setIsDrilldownOpen(false)} 
-                  className="p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+                  className="p-2 text-[#7A746B] hover:text-[#111827] hover:bg-white rounded-xl transition-colors cursor-pointer"
                 >
                   <X size={20} />
                 </button>
               </div>
 
               {/* Category Quick Filter Pills */}
-              <div className="px-6 py-3 border-b border-gray-100 bg-gray-50/70 flex items-center gap-2 overflow-x-auto">
-                <span className="text-xs font-bold text-gray-500 shrink-0">Filter Slice:</span>
+              <div className="px-6 py-3 border-b border-[#EBE5DB] bg-[#FAF7F2] flex items-center gap-2 overflow-x-auto">
+                <span className="text-xs font-bold text-[#7A746B] shrink-0">Filter Slice:</span>
                 {["all", ...inventoryData.map(i => i.category)].slice(0, 8).map((catName) => (
                   <button
                     key={catName}
                     onClick={() => handleOpenDrilldown(catName)}
                     className={`px-3 py-1 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
                       drilldownCategory === catName 
-                        ? 'bg-blue-600 text-white shadow-sm' 
-                        : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-100'
+                        ? 'bg-[#0A1628] text-[#F5EAD4] border border-[#233550] shadow-xs' 
+                        : 'bg-white text-[#2C2417] border border-[#DDD5C9] hover:bg-[#F5EFE6]'
                     }`}
                   >
                     {catName === "all" ? "All Segments" : catName}
@@ -4234,54 +4226,54 @@ export default function App() {
               </div>
 
               {/* Modal Body */}
-              <div className="p-6 overflow-y-auto flex-1 space-y-6">
+              <div className="p-6 overflow-y-auto flex-1 space-y-6 bg-white">
                 {isDrilldownLoading ? (
-                  <div className="py-20 flex flex-col items-center justify-center gap-3 text-gray-400">
-                    <RefreshCw size={32} className="animate-spin text-blue-600" />
+                  <div className="py-20 flex flex-col items-center justify-center gap-3 text-[#7A746B]">
+                    <RefreshCw size={32} className="animate-spin text-[#C5A880]" />
                     <p className="text-sm font-semibold">Running root cause analytics...</p>
                   </div>
                 ) : drilldownData ? (
                   <>
                     {/* Automated Root Cause Diagnostics Box */}
-                    <div className="p-5 bg-gradient-to-br from-blue-50 to-indigo-50/60 rounded-2xl border border-blue-200/80">
+                    <div className="p-5 bg-gradient-to-br from-[#F6F0E6] via-[#EFE7D8] to-[#E5DAC8] rounded-2xl border border-[#DACBB5]">
                       <div className="flex items-center gap-2 mb-2">
-                        <Sparkles size={16} className="text-blue-600" />
-                        <h4 className="text-sm font-extrabold text-blue-950">Automated Root-Cause Diagnostic</h4>
+                        <Sparkles size={16} className="text-[#8A6A34]" />
+                        <h4 className="text-sm font-extrabold text-[#2A2318]">Automated Root-Cause Diagnostic</h4>
                       </div>
-                      <p className="text-xs text-blue-900 leading-relaxed font-medium">
+                      <p className="text-xs text-[#4A4031] leading-relaxed font-medium">
                         {drilldownData.root_cause_summary}
                       </p>
                     </div>
 
                     {/* Metric Cards Row */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                      <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-                        <p className="text-xs font-bold text-gray-500 mb-1">Segment Revenue</p>
-                        <p className="text-xl font-extrabold text-gray-900">${(drilldownData.total_revenue || 0).toLocaleString()}</p>
+                      <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#EBE5DB]">
+                        <p className="text-xs font-bold text-[#7A746B] mb-1">Segment Revenue</p>
+                        <p className="text-xl font-extrabold text-[#111827]">${(drilldownData.total_revenue || 0).toLocaleString()}</p>
                       </div>
-                      <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-                        <p className="text-xs font-bold text-gray-500 mb-1">Average Order</p>
-                        <p className="text-xl font-extrabold text-gray-900">${(drilldownData.average_order || 0).toFixed(2)}</p>
+                      <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#EBE5DB]">
+                        <p className="text-xs font-bold text-[#7A746B] mb-1">Average Order</p>
+                        <p className="text-xl font-extrabold text-[#111827]">${(drilldownData.average_order || 0).toFixed(2)}</p>
                       </div>
-                      <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-                        <p className="text-xs font-bold text-gray-500 mb-1">Top Product SKU</p>
-                        <p className="text-sm font-extrabold text-blue-600 truncate">{drilldownData.top_sku || "N/A"}</p>
+                      <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#EBE5DB]">
+                        <p className="text-xs font-bold text-[#7A746B] mb-1">Top Product SKU</p>
+                        <p className="text-sm font-extrabold text-[#8A6A34] truncate">{drilldownData.top_sku || "N/A"}</p>
                       </div>
-                      <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-                        <p className="text-xs font-bold text-gray-500 mb-1">Key Customer</p>
-                        <p className="text-sm font-extrabold text-indigo-600 truncate">ID #{drilldownData.top_customer || "1"}</p>
+                      <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#EBE5DB]">
+                        <p className="text-xs font-bold text-[#7A746B] mb-1">Key Customer</p>
+                        <p className="text-sm font-extrabold text-[#0A1628] truncate">ID #{drilldownData.top_customer || "1"}</p>
                       </div>
                     </div>
 
                     {/* Underlying Granular Transactions Table */}
                     <div>
-                      <h4 className="text-sm font-extrabold text-gray-900 mb-3 flex items-center justify-between">
-                        <span>Underlying Transaction Records ({drilldownData.total_records})</span>
-                        <span className="text-xs text-gray-400 font-normal">Sorted by highest transaction value</span>
+                      <h4 className="text-sm font-extrabold text-[#111827] mb-3 flex items-center justify-between">
+                        <span>Underlying Transaction Records ({(drilldownData.total_records || 0).toLocaleString()})</span>
+                        <span className="text-xs text-[#7A746B] font-normal">Sorted by highest transaction value</span>
                       </h4>
-                      <div className="border border-gray-200 rounded-2xl overflow-hidden shadow-sm">
+                      <div className="border border-[#EBE5DB] rounded-2xl overflow-hidden shadow-xs">
                         <table className="w-full text-left text-xs">
-                          <thead className="bg-gray-50 text-gray-600 font-bold border-b border-gray-200">
+                          <thead className="bg-[#FAF7F2] text-[#7A746B] font-bold border-b border-[#EBE5DB]">
                             <tr>
                               <th className="p-3">Date</th>
                               <th className="p-3">Category</th>
@@ -4291,19 +4283,19 @@ export default function App() {
                               <th className="p-3 text-right">Amount</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-gray-100">
+                          <tbody className="divide-y divide-[#EBE5DB]">
                             {(drilldownData.transactions || []).map((tx: any) => (
-                              <tr key={tx.id} className="hover:bg-blue-50/40 transition-colors">
-                                <td className="p-3 text-gray-600 font-medium">{tx.date}</td>
-                                <td className="p-3 font-bold text-gray-800">{tx.category}</td>
-                                <td className="p-3 font-mono text-gray-600">{tx.product_sku}</td>
-                                <td className="p-3 text-gray-600">#{tx.customer_id}</td>
+                              <tr key={tx.id} className="hover:bg-[#FAF7F2] transition-colors">
+                                <td className="p-3 text-[#7A746B] font-medium">{tx.date}</td>
+                                <td className="p-3 font-bold text-[#111827]">{tx.category}</td>
+                                <td className="p-3 font-mono text-[#7A746B]">{tx.product_sku}</td>
+                                <td className="p-3 text-[#7A746B]">#{tx.customer_id}</td>
                                 <td className="p-3">
-                                  <span className="px-2 py-0.5 bg-gray-100 text-gray-700 text-[10px] font-semibold rounded-md">
+                                  <span className="px-2 py-0.5 bg-[#F5EFE6] border border-[#DDD5C9] text-[#2C2417] text-[10px] font-semibold rounded-md">
                                     {tx.source}
                                   </span>
                                 </td>
-                                <td className="p-3 text-right font-extrabold text-gray-900">
+                                <td className="p-3 text-right font-extrabold text-[#111827]">
                                   ${tx.amount.toLocaleString()}
                                 </td>
                               </tr>
@@ -4317,11 +4309,11 @@ export default function App() {
               </div>
 
               {/* Modal Footer */}
-              <div className="p-4 border-t border-gray-100 bg-gray-50 flex items-center justify-between">
-                <span className="text-xs text-gray-500 font-medium">AI Diagnostic Engine • Real-time database slice</span>
+              <div className="p-4 border-t border-[#EBE5DB] bg-[#FAF7F2] flex items-center justify-between">
+                <span className="text-xs text-[#7A746B] font-medium">AI Diagnostic Engine • Real-time database slice</span>
                 <button 
                   onClick={() => setIsDrilldownOpen(false)}
-                  className="px-5 py-2 bg-gray-900 hover:bg-black text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                  className="px-5 py-2 bg-[#0A1628] hover:bg-[#15253F] text-[#F5EAD4] border border-[#233550] text-xs font-bold rounded-xl transition-colors cursor-pointer"
                 >
                   Close Inspection
                 </button>
