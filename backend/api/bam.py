@@ -4,13 +4,27 @@ from sqlalchemy import func, desc
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
+from cryptography.fernet import Fernet, InvalidToken
+import base64
+import hashlib
+import ipaddress
 import random
 import os
 import requests
 import re
 
-from models.database import get_db, Transaction, AlertNotification, FileRecord, IntegrationSetting, get_active_transaction_filter, get_completed_rollup_summary
-from api.auth import get_current_user_id
+from models.database import (
+    get_db,
+    Transaction,
+    AlertNotification,
+    FileRecord,
+    IntegrationSetting,
+    get_active_transaction_filter,
+    get_completed_rollup_summary,
+    normalize_category_label,
+    aggregate_category_totals,
+)
+from api.auth import get_current_user_id, SECRET_KEY
 
 router = APIRouter(prefix="/api/bam", tags=["bam"])
 
@@ -621,7 +635,7 @@ def get_drilldown_analysis(
     query = db.query(Transaction).filter(tx_filter)
 
     if category and category.lower() != "all":
-        query = query.filter(Transaction.category == category)
+        query = query.filter(func.lower(Transaction.category) == category.strip().lower())
     if date:
         query = query.filter(Transaction.date == date)
 
@@ -797,19 +811,15 @@ def get_bam_scorecards(
             inv_label = "Optimal Levels"
 
     # 3. Category Distribution for Donut Chart
-    cat_sales = db.query(
-        Transaction.category,
-        func.sum(Transaction.amount).label('cat_rev')
-    ).filter(tx_filter).group_by(Transaction.category).order_by(desc(func.sum(Transaction.amount))).all()
-    
+    cat_sales = aggregate_category_totals(db, tx_filter)
+
     palette = ["#3B82F6", "#10B981", "#8B5CF6", "#F59E0B", "#EC4899", "#6366F1", "#14B8A6"]
     category_distribution = []
-    
-    for idx, row in enumerate(cat_sales):
-        rev = float(row.cat_rev or 0.0)
+
+    for idx, (cat_name, rev) in enumerate(cat_sales):
         pct = round((rev / total_rev) * 100, 1) if total_rev > 0 else 0.0
         category_distribution.append({
-            "name": row.category or "Uncategorized",
+            "name": cat_name,
             "value": round(rev, 2),
             "percentage": pct,
             "color": palette[idx % len(palette)]
@@ -837,6 +847,294 @@ def get_bam_scorecards(
 # -------------------------------------------------------------
 # 6. BUSINESS STORE & PAYMENT INTEGRATIONS
 # -------------------------------------------------------------
+_SENSITIVE_CONFIG_KEYS = ("api_key", "secret_key", "access_token", "webhook_secret", "application_id")
+
+
+def _get_integration_fernet() -> Fernet:
+    key_source = os.getenv("INTEGRATION_ENCRYPTION_KEY") or SECRET_KEY
+    derived = base64.urlsafe_b64encode(hashlib.sha256(key_source.encode("utf-8")).digest())
+    return Fernet(derived)
+
+
+def _mask_secret(raw_val: str) -> str:
+    s = str(raw_val or "").strip()
+    if len(s) <= 8:
+        return "••••"
+    return f"{s[:4]}••••{s[-4:]}"
+
+
+def _encrypt_integration_config(raw_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Encrypts sensitive API keys with Fernet at rest and stores masked display variants."""
+    fernet = _get_integration_fernet()
+    stored: Dict[str, Any] = {}
+    for k, v in (raw_config or {}).items():
+        if k.endswith("_enc") or k.endswith("_masked"):
+            continue
+        if k in _SENSITIVE_CONFIG_KEYS:
+            sv = str(v or "").strip()
+            if sv:
+                stored[f"{k}_enc"] = fernet.encrypt(sv.encode("utf-8")).decode("utf-8")
+                stored[f"{k}_masked"] = _mask_secret(sv)
+        else:
+            stored[k] = v
+    return stored
+
+
+def _decrypt_integration_config(stored_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Decrypts stored credentials for server-side API sync, with legacy plaintext fallback."""
+    if not isinstance(stored_config, dict):
+        return {}
+    fernet = _get_integration_fernet()
+    resolved: Dict[str, Any] = {}
+    for k, v in stored_config.items():
+        if k.endswith("_enc") and isinstance(v, str):
+            base_k = k[:-4]
+            try:
+                resolved[base_k] = fernet.decrypt(v.encode("utf-8")).decode("utf-8")
+            except InvalidToken:
+                pass
+        elif not k.endswith("_masked"):
+            resolved.setdefault(k, v)
+    return resolved
+
+
+def _sanitize_public_config(stored_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Removes encrypted blobs and any legacy raw secrets from API responses."""
+    if not isinstance(stored_config, dict):
+        return {}
+    public: Dict[str, Any] = {}
+    for k, v in stored_config.items():
+        if k.endswith("_enc"):
+            continue
+        if k in _SENSITIVE_CONFIG_KEYS:
+            if f"{k}_masked" not in stored_config and v:
+                public[f"{k}_masked"] = _mask_secret(str(v))
+            continue
+        public[k] = v
+    return public
+
+
+def _validate_shopify_domain(raw_domain: str) -> str:
+    domain = re.sub(r"^https?://", "", str(raw_domain or "").strip(), flags=re.IGNORECASE)
+    domain = domain.split("/")[0].split("?")[0].strip().lower()
+    if not domain or "@" in domain or ":" in domain or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain):
+        raise HTTPException(status_code=400, detail="Invalid Shopify store domain. Use e.g. my-store.myshopify.com.")
+    if domain in {"localhost", "localhost.localdomain"} or domain.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(status_code=400, detail="Local or internal hosts are not allowed for store domains.")
+    try:
+        ip_obj = ipaddress.ip_address(domain)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            raise HTTPException(status_code=400, detail="Private or loopback IP addresses are not allowed.")
+    except ValueError:
+        pass
+    return domain
+
+
+def _iso_date_prefix(raw_ts: Optional[str]) -> str:
+    if raw_ts:
+        s = str(raw_ts).strip()
+        if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+            return s[:10]
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _fetch_shopify_orders(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    domain = _validate_shopify_domain(cfg.get("store_domain", ""))
+    token = str(cfg.get("api_key") or cfg.get("access_token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Shopify Admin API access token is missing.")
+    url = f"https://{domain}/admin/api/2024-10/orders.json"
+    try:
+        resp = requests.get(
+            url,
+            headers={"X-Shopify-Access-Token": token, "Accept": "application/json"},
+            params={"status": "any", "limit": 50},
+            timeout=12,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach Shopify store '{domain}': {exc}")
+
+    if resp.status_code in (401, 403):
+        raise HTTPException(status_code=400, detail="Shopify rejected the API access token (401/403).")
+    if resp.status_code == 404:
+        raise HTTPException(status_code=400, detail=f"Shopify store endpoint not found for '{domain}'.")
+    if not resp.ok:
+        raise HTTPException(status_code=502, detail=f"Shopify API returned HTTP {resp.status_code}.")
+
+    orders = resp.json().get("orders", []) if resp.content else []
+    normalized: List[Dict[str, Any]] = []
+    for order in orders:
+        if order.get("cancelled_at") or str(order.get("financial_status", "")).lower() == "voided":
+            continue
+        amt = float(order.get("total_price") or order.get("subtotal_price") or 0.0)
+        if amt <= 0:
+            continue
+        line_items = order.get("line_items") or []
+        first_item = line_items[0] if line_items else {}
+        qty_sum = sum(int(li.get("quantity") or 1) for li in line_items) or 1
+        cust_obj = order.get("customer") or {}
+        cust_name = (
+            str(cust_obj.get("id") or "")
+            or f"{cust_obj.get('first_name', '')} {cust_obj.get('last_name', '')}".strip()
+            or "Shopify Customer"
+        )
+        normalized.append({
+            "external_id": f"shopify:{order.get('id')}",
+            "date": _iso_date_prefix(order.get("created_at")),
+            "amount": round(amt, 2),
+            "category": normalize_category_label(first_item.get("product_type") or "E-Commerce Orders"),
+            "product_sku": str(first_item.get("sku") or first_item.get("title") or "SHOPIFY-ORDER")[:64],
+            "customer_id": cust_name[:64],
+            "units_sold": qty_sum,
+            "source": "Shopify Store",
+        })
+    return normalized
+
+
+def _fetch_stripe_charges(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    secret_key = str(cfg.get("secret_key") or cfg.get("api_key") or "").strip()
+    if not secret_key:
+        raise HTTPException(status_code=400, detail="Stripe Secret Key is missing.")
+    try:
+        resp = requests.get(
+            "https://api.stripe.com/v1/charges",
+            headers={"Authorization": f"Bearer {secret_key}"},
+            params={"limit": 50},
+            timeout=12,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach Stripe API: {exc}")
+
+    if resp.status_code in (401, 403):
+        raise HTTPException(status_code=400, detail="Stripe rejected the Secret Key (401/403).")
+    if not resp.ok:
+        raise HTTPException(status_code=502, detail=f"Stripe API returned HTTP {resp.status_code}.")
+
+    charges = resp.json().get("data", []) if resp.content else []
+    normalized: List[Dict[str, Any]] = []
+    for ch in charges:
+        if not ch.get("paid") or ch.get("status") != "succeeded":
+            continue
+        net_cents = int(ch.get("amount") or 0) - int(ch.get("amount_refunded") or 0)
+        if net_cents <= 0:
+            continue
+        created_ts = ch.get("created")
+        dt_str = (
+            datetime.fromtimestamp(int(created_ts), tz=timezone.utc).strftime("%Y-%m-%d")
+            if created_ts
+            else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        )
+        meta = ch.get("metadata") or {}
+        normalized.append({
+            "external_id": f"stripe:{ch.get('id')}",
+            "date": dt_str,
+            "amount": round(net_cents / 100.0, 2),
+            "category": normalize_category_label(meta.get("category") or "Card Payments"),
+            "product_sku": str(meta.get("sku") or ch.get("description") or "STRIPE-CHARGE")[:64],
+            "customer_id": str(ch.get("customer") or ch.get("billing_details", {}).get("email") or "Stripe Customer")[:64],
+            "units_sold": 1,
+            "source": "Stripe Payments",
+        })
+    return normalized
+
+
+def _fetch_square_payments(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    token = str(cfg.get("api_key") or cfg.get("application_id") or cfg.get("access_token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Square Access Token is missing.")
+    params: Dict[str, Any] = {"limit": 50}
+    loc_id = str(cfg.get("location_id") or "").strip()
+    if loc_id and " " not in loc_id:
+        params["location_id"] = loc_id
+    try:
+        resp = requests.get(
+            "https://connect.squareup.com/v2/payments",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            params=params,
+            timeout=12,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach Square API: {exc}")
+
+    if resp.status_code in (401, 403):
+        raise HTTPException(status_code=400, detail="Square rejected the Access Token (401/403).")
+    if not resp.ok:
+        raise HTTPException(status_code=502, detail=f"Square API returned HTTP {resp.status_code}.")
+
+    payments = resp.json().get("payments", []) if resp.content else []
+    normalized: List[Dict[str, Any]] = []
+    for pay in payments:
+        if pay.get("status") != "COMPLETED":
+            continue
+        amt_cents = int((pay.get("amount_money") or {}).get("amount") or 0)
+        if amt_cents <= 0:
+            continue
+        normalized.append({
+            "external_id": f"square:{pay.get('id')}",
+            "date": _iso_date_prefix(pay.get("created_at")),
+            "amount": round(amt_cents / 100.0, 2),
+            "category": normalize_category_label("In-Store POS"),
+            "product_sku": str(pay.get("order_id") or "SQUARE-POS")[:64],
+            "customer_id": str(pay.get("customer_id") or "POS Walk-in")[:64],
+            "units_sold": 1,
+            "source": "Square POS",
+        })
+    return normalized
+
+
+def _import_external_orders(db: Session, user_id: int, orders: List[Dict[str, Any]]) -> tuple[int, int]:
+    """Inserts external platform transactions idempotently using external_id deduplication."""
+    if not orders:
+        return 0, 0
+    existing_raws = (
+        db.query(Transaction.raw_data)
+        .filter(
+            Transaction.user_id == user_id,
+            Transaction.file_id.is_(None),
+            Transaction.raw_data.isnot(None),
+        )
+        .all()
+    )
+    seen_ids = {
+        str(r[0].get("external_id"))
+        for r in existing_raws
+        if isinstance(r[0], dict) and r[0].get("external_id")
+    }
+
+    imported = 0
+    skipped = 0
+    for item in orders:
+        ext_id = item["external_id"]
+        if ext_id in seen_ids:
+            skipped += 1
+            continue
+        seen_ids.add(ext_id)
+        amt = float(item["amount"])
+        cost_amt = round(amt * 0.65, 2)
+        net_amt = round(amt * 0.15, 2)
+        db.add(Transaction(
+            user_id=user_id,
+            file_id=None,
+            date=item["date"],
+            amount=amt,
+            category=item["category"],
+            product_sku=item["product_sku"],
+            customer_id=item["customer_id"],
+            cost_amount=cost_amt,
+            net_profit_amount=net_amt,
+            units_sold=item.get("units_sold", 1),
+            record_count=1,
+            raw_data={
+                "source": item["source"],
+                "external_id": ext_id,
+                "cost": cost_amt,
+                "net_profit": net_amt,
+            },
+        ))
+        imported += 1
+    return imported, skipped
+
+
 @router.get("/integrations")
 def get_integrations(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
     settings = db.query(IntegrationSetting).filter(IntegrationSetting.user_id == user_id).all()
@@ -849,86 +1147,125 @@ def get_integrations(db: Session = Depends(get_db), user_id: int = Depends(get_c
         if s.platform in result:
             result[s.platform] = {
                 "connected": bool(s.is_connected == 1),
-                "config": s.config or {}
+                "config": _sanitize_public_config(s.config),
             }
     return result
 
+
 @router.post("/integrations/connect")
 def connect_integration(
-    req: IntegrationConfigRequest, 
-    db: Session = Depends(get_db), 
-    user_id: int = Depends(get_current_user_id)
+    req: IntegrationConfigRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
 ):
+    platform = (req.platform or "").strip().lower()
+    if platform not in ("shopify", "stripe", "square"):
+        raise HTTPException(status_code=400, detail="Unsupported integration platform.")
+
+    raw_cfg = dict(req.config or {})
+    if platform == "shopify":
+        raw_cfg["store_domain"] = _validate_shopify_domain(raw_cfg.get("store_domain", ""))
+
+    stored_config = _encrypt_integration_config(raw_cfg)
     setting = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id, 
-        IntegrationSetting.platform == req.platform
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == platform,
     ).first()
-    
-    clean_config = dict(req.config)
-    if "api_key" in clean_config and len(str(clean_config["api_key"])) > 8:
-        raw_key = str(clean_config["api_key"])
-        clean_config["api_key_masked"] = raw_key[:4] + "••••" + raw_key[-4:]
-    if "secret_key" in clean_config and len(str(clean_config["secret_key"])) > 8:
-        raw_key = str(clean_config["secret_key"])
-        clean_config["secret_key_masked"] = raw_key[:4] + "••••" + raw_key[-4:]
 
     if setting:
         setting.is_connected = 1
-        setting.config = clean_config
+        setting.config = stored_config
         setting.updated_at = datetime.now(timezone.utc)
     else:
         setting = IntegrationSetting(
             user_id=user_id,
-            platform=req.platform,
+            platform=platform,
             is_connected=1,
-            config=clean_config
+            config=stored_config,
         )
         db.add(setting)
 
-    platform_name = req.platform.capitalize()
+    platform_name = platform.capitalize()
     notif = AlertNotification(
         user_id=user_id,
         title=f"{platform_name} Integration Active",
-        message=f"{platform_name} store channel has been securely connected. Real-time transaction webhooks are now listening.",
+        message=f"{platform_name} credentials encrypted at rest. Channel is ready for live transaction syncing.",
         severity="success",
         metric_type="integration",
-        is_read=0
+        is_read=0,
     )
     db.add(notif)
     db.commit()
 
-    return {"status": "success", "message": f"{platform_name} channel connected successfully!", "platform": req.platform}
+    return {
+        "status": "success",
+        "message": f"{platform_name} channel connected securely!",
+        "platform": platform,
+        "config": _sanitize_public_config(stored_config),
+    }
+
 
 @router.post("/integrations/disconnect")
 def disconnect_integration(
-    req: IntegrationDisconnectRequest, 
-    db: Session = Depends(get_db), 
-    user_id: int = Depends(get_current_user_id)
+    req: IntegrationDisconnectRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
 ):
+    platform = (req.platform or "").strip().lower()
     setting = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id, 
-        IntegrationSetting.platform == req.platform
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == platform,
     ).first()
     if setting:
         setting.is_connected = 0
         db.commit()
-    return {"status": "success", "message": f"{req.platform.capitalize()} disconnected."}
+    return {"status": "success", "message": f"{platform.capitalize()} disconnected."}
+
 
 @router.post("/integrations/sync")
 def sync_integration(
-    req: IntegrationDisconnectRequest, 
-    db: Session = Depends(get_db), 
-    user_id: int = Depends(get_current_user_id)
+    req: IntegrationDisconnectRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
 ):
+    platform = (req.platform or "").strip().lower()
     setting = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id, 
-        IntegrationSetting.platform == req.platform,
-        IntegrationSetting.is_connected == 1
+        IntegrationSetting.user_id == user_id,
+        IntegrationSetting.platform == platform,
+        IntegrationSetting.is_connected == 1,
     ).first()
     if not setting:
-        raise HTTPException(status_code=400, detail=f"{req.platform.capitalize()} is not connected. Configure credentials first.")
-    
+        raise HTTPException(status_code=400, detail=f"{platform.capitalize()} is not connected. Configure credentials first.")
+
+    decrypted_cfg = _decrypt_integration_config(setting.config)
+    if platform == "shopify":
+        orders = _fetch_shopify_orders(decrypted_cfg)
+    elif platform == "stripe":
+        orders = _fetch_stripe_charges(decrypted_cfg)
+    elif platform == "square":
+        orders = _fetch_square_payments(decrypted_cfg)
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported integration platform.")
+
+    imported, skipped = _import_external_orders(db, user_id, orders)
+    if imported > 0:
+        db.add(AlertNotification(
+            user_id=user_id,
+            title=f"{platform.capitalize()} Sync Completed",
+            message=f"Imported {imported} new transaction(s) from {platform.capitalize()} ({skipped} existing skipped).",
+            severity="success",
+            metric_type="integration",
+            is_read=0,
+        ))
+    db.commit()
+
     return {
         "status": "success",
-        "message": f"Successfully synchronized with {req.platform.capitalize()}. All latest transactions are up to date."
+        "imported": imported,
+        "skipped_duplicates": skipped,
+        "message": (
+            f"Synced {imported} new transaction(s) from {platform.capitalize()} ({skipped} duplicates skipped)."
+            if orders
+            else f"Connected to {platform.capitalize()} successfully. No new completed transactions found."
+        ),
     }

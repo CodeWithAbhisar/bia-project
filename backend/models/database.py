@@ -1,8 +1,9 @@
-from sqlalchemy import create_engine, Column, Integer, String, Float, JSON, DateTime, Index, func, and_, or_
+from sqlalchemy import create_engine, Column, Integer, String, Float, JSON, DateTime, Text, Index, func, and_, or_
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from datetime import datetime, timezone
 import os
+import re
 
 # Reads DATABASE_URL from environment variable.
 # Local dev: sqlite:///./sql_app.db  (auto-fallback)
@@ -121,6 +122,72 @@ class ArchivedFile(Base):
     transaction_count = Column(Integer, default=0)
     transactions_payload = Column(JSON, nullable=True)  # full snapshot of rows
     deleted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class DocumentChunk(Base):
+    """Persistent SQL-backed document vector chunks for RAG search across deploys."""
+    __tablename__ = "rag_document_chunks"
+    __table_args__ = (
+        Index("ix_rag_chunks_user_file", "user_id", "file_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    file_id = Column(Integer, nullable=True, index=True)
+    chunk_index = Column(Integer, nullable=False, default=0)
+    source = Column(String, nullable=False)
+    content = Column(Text, nullable=False)
+    embedding = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+_MINOR_CATEGORY_WORDS = frozenset({"and", "or", "of", "the", "for", "in", "on", "to", "a", "an", "with"})
+
+
+def normalize_category_label(raw: object, fallback: str = "Uncategorized") -> str:
+    """Canonicalizes category spacing and casing without mangling short acronyms like IT or SKU."""
+    if raw is None:
+        return fallback
+    cleaned = re.sub(r"\s+", " ", str(raw).replace("\x00", "")).strip()
+    if not cleaned or cleaned.lower() in {"nan", "none", "null", "n/a", "na"}:
+        return fallback
+    # Preserve mixed-case labels and short uppercase acronyms (<=4 chars like 'IT', 'POS', 'B2B')
+    if cleaned != cleaned.lower() and not (cleaned.isupper() and len(cleaned) > 4):
+        return cleaned
+    words = cleaned.split(" ")
+    titled = []
+    for idx, word in enumerate(words):
+        low = word.lower()
+        if idx > 0 and low in _MINOR_CATEGORY_WORDS:
+            titled.append(low)
+        else:
+            titled.append(word[:1].upper() + word[1:].lower() if word else word)
+    return " ".join(titled)
+
+
+def aggregate_category_totals(db: Session, tx_filter) -> list[tuple[str, float]]:
+    """Aggregates category revenue in SQL and merges legacy case/whitespace duplicates cleanly."""
+    rows = (
+        db.query(Transaction.category, func.sum(Transaction.amount))
+        .filter(tx_filter)
+        .group_by(Transaction.category)
+        .all()
+    )
+    merged: dict[str, dict] = {}
+    for raw_cat, raw_amt in rows:
+        label = normalize_category_label(raw_cat, fallback="Uncategorized")
+        key = label.lower()
+        amt = float(raw_amt or 0.0)
+        if key not in merged:
+            merged[key] = {"label": label, "amount": amt}
+        else:
+            merged[key]["amount"] += amt
+            cur = merged[key]["label"]
+            if cur == cur.lower() and label != label.lower():
+                merged[key]["label"] = label
+    items = [(v["label"], float(v["amount"])) for v in merged.values()]
+    items.sort(key=lambda pair: pair[1], reverse=True)
+    return items
 
 Base.metadata.create_all(bind=engine)
 

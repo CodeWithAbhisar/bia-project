@@ -103,9 +103,14 @@ export async function POST(req: Request) {
     const apiUrl = (process.env.NEXT_PUBLIC_API_URL || "https://bia-project-backend.onrender.com").replace(/\/$/, "");
 
     // 1. Ask backend to generate & persist OTP in the database
+    const backendHeaders: Record<string, string> = { "Content-Type": "application/json" };
+    if (process.env.INTERNAL_OTP_SECRET) {
+      backendHeaders["X-Internal-Secret"] = process.env.INTERNAL_OTP_SECRET;
+    }
+
     const backendRes = await fetch(`${apiUrl}/api/auth/create-otp`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: backendHeaders,
       body: JSON.stringify({ email: normalizedEmail }),
     });
 

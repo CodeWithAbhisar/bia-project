@@ -1,12 +1,15 @@
+import csv
 import gc
 import math
 import json
+import os
 import re
+import tempfile
 from datetime import date, datetime
 import numpy as np
 import pandas as pd
 import models.database as db_mod
-from models.database import FileRecord, Transaction
+from models.database import FileRecord, Transaction, normalize_category_label
 from services.sarvam_client import generate_response
 
 TARGET_FIELDS = ("date", "amount", "category", "product_sku", "customer_id", "quantity", "remaining")
@@ -45,7 +48,7 @@ def _score_column(col: str, exact_names: tuple, strong_tokens: tuple, weak_token
     if not norm:
         return 0
     tokens = set(norm.split("_"))
-    if any(ex in tokens or ex in norm for ex in exclude_tokens):
+    if any(ex in tokens or (len(ex) >= 4 and ex in norm) for ex in exclude_tokens):
         return 0
     if norm in exact_names:
         return 100
@@ -426,6 +429,175 @@ def _normalize_text_col(series: pd.Series, fallback: str) -> list[str]:
     return out
 
 
+def _seed_category_canon_map(db_sess, raw_conn, is_postgres: bool, user_id: int, sample_values=None) -> dict[str, str]:
+    """Builds a case-insensitive canonical display map seeded from DB history and sample rows."""
+    canon: dict[str, str] = {}
+    existing: list[str] = []
+    try:
+        if is_postgres and raw_conn is not None:
+            with raw_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT category FROM transactions WHERE user_id = %s AND category IS NOT NULL LIMIT 500",
+                    (user_id,),
+                )
+                existing = [row[0] for row in cur.fetchall() if row and row[0]]
+        elif db_sess is not None:
+            existing = [
+                row[0]
+                for row in db_sess.query(Transaction.category)
+                .filter(Transaction.user_id == user_id, Transaction.category.isnot(None))
+                .distinct()
+                .limit(500)
+                .all()
+                if row and row[0]
+            ]
+    except Exception:
+        pass
+
+    for raw in existing:
+        label = normalize_category_label(raw)
+        key = label.lower()
+        if key not in canon:
+            canon[key] = label
+
+    if sample_values is not None:
+        for raw in sample_values:
+            label = normalize_category_label(raw)
+            key = label.lower()
+            # Prefer a mixed-case form if we haven't seen one from DB yet
+            if key not in canon or (canon[key] == canon[key].lower() and label != label.lower()):
+                canon[key] = label
+    return canon
+
+
+def _normalize_category_col(series: pd.Series, canon_map: dict[str, str], fallback: str = "Uncategorized") -> list[str]:
+    """Normalizes category casing/spacing quickly using unique values in the chunk."""
+    local_map: dict[str, str] = {}
+    for uniq in pd.unique(series.dropna()):
+        label = normalize_category_label(uniq, fallback=fallback)
+        key = label.lower()
+        if key in canon_map:
+            local_map[uniq] = canon_map[key]
+        else:
+            canon_map[key] = label
+            local_map[uniq] = label
+
+    out = []
+    for v in series.tolist():
+        if pd.isna(v):
+            out.append(fallback)
+        else:
+            out.append(local_map.get(v) or normalize_category_label(v, fallback=fallback))
+    return out
+
+
+def convert_excel_to_temp_csv(excel_path: str, original_filename: str | None = None) -> str:
+    """Streams an uploaded .xlsx/.xlsm/.xls spreadsheet into a temporary UTF-8 CSV file."""
+    target_name = (original_filename or excel_path).lower()
+    fd, tmp_csv_path = tempfile.mkstemp(prefix="bia_xlsx_", suffix=".csv")
+    os.close(fd)
+
+    try:
+        if target_name.endswith((".xlsx", ".xlsm")):
+            import openpyxl
+
+            wb = openpyxl.load_workbook(excel_path, read_only=True, data_only=True)
+            try:
+                if not wb.sheetnames:
+                    raise ValueError("Excel workbook contains no worksheets.")
+                best_sheet = None
+                best_score = -1
+                for name in wb.sheetnames[:10]:
+                    ws_cand = wb[name]
+                    non_empty_sample = 0
+                    for row in ws_cand.iter_rows(max_row=20, values_only=True):
+                        if any(cell is not None and str(cell).strip() != "" for cell in row):
+                            non_empty_sample += 1
+                    est_rows = ws_cand.max_row or non_empty_sample
+                    score = non_empty_sample * 100000 + est_rows
+                    if non_empty_sample > 0 and score > best_score:
+                        best_score = score
+                        best_sheet = ws_cand
+
+                if best_sheet is None:
+                    raise ValueError("Excel workbook contains no readable data rows.")
+
+                rows_written = 0
+                header_cols = None
+                with open(tmp_csv_path, "w", encoding="utf-8", newline="") as out_f:
+                    writer = csv.writer(out_f)
+                    for row in best_sheet.iter_rows(values_only=True):
+                        if not any(cell is not None and str(cell).strip() != "" for cell in row):
+                            continue
+                        if header_cols is None:
+                            # Trim trailing None header cells while keeping alignment
+                            last_non_empty = max(
+                                i for i, cell in enumerate(row) if cell is not None and str(cell).strip() != ""
+                            )
+                            header_cols = [
+                                str(row[i]).strip() if (row[i] is not None and str(row[i]).strip()) else f"Column_{i + 1}"
+                                for i in range(last_non_empty + 1)
+                            ]
+                            writer.writerow(header_cols)
+                            continue
+                        formatted = []
+                        for i in range(len(header_cols)):
+                            val = row[i] if i < len(row) else None
+                            if val is None:
+                                formatted.append("")
+                            elif isinstance(val, (datetime, date)):
+                                formatted.append(val.strftime("%Y-%m-%d"))
+                            else:
+                                formatted.append(str(val).replace("\x00", ""))
+                        writer.writerow(formatted)
+                        rows_written += 1
+
+                if header_cols is None or rows_written == 0:
+                    raise ValueError("Excel spreadsheet contains no data rows.")
+            finally:
+                wb.close()
+        else:
+            df = None
+            try:
+                df = pd.read_excel(excel_path, engine="xlrd", dtype=object)
+            except Exception as xl_err:
+                # Some ERP exports name plain CSV/TSV files with a .xls suffix
+                try:
+                    df = read_csv_resilient(excel_path)
+                except Exception:
+                    raise ValueError(f"Could not parse Excel file: {xl_err}")
+            df = df.dropna(how="all")
+            df = df.loc[:, ~df.columns.astype(str).str.match(r"^Unnamed:\s*\d+$")]
+            if df.empty or df.shape[1] == 0:
+                raise ValueError("Excel spreadsheet contains no readable data rows.")
+            df.to_csv(tmp_csv_path, index=False, encoding="utf-8")
+
+        return tmp_csv_path
+    except Exception:
+        if os.path.exists(tmp_csv_path):
+            try:
+                os.remove(tmp_csv_path)
+            except OSError:
+                pass
+        raise
+
+
+def process_and_load_tabular(file_path: str, user_id: int, file_id: int = None, original_filename: str | None = None):
+    """Unified tabular ingestion entrypoint supporting .csv, .csv.gz, .xlsx, .xlsm, and .xls."""
+    target_name = (original_filename or file_path).lower()
+    if target_name.endswith((".xlsx", ".xlsm", ".xls")):
+        tmp_csv_path = convert_excel_to_temp_csv(file_path, original_filename=original_filename)
+        try:
+            return process_and_load_csv(tmp_csv_path, user_id=user_id, file_id=file_id)
+        finally:
+            if os.path.exists(tmp_csv_path):
+                try:
+                    os.remove(tmp_csv_path)
+                except OSError:
+                    pass
+    return process_and_load_csv(file_path, user_id=user_id, file_id=file_id)
+
+
 def _flush_batch(
     db,
     raw_conn,
@@ -584,6 +756,12 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
 
         cost_col = _find_financial_column(original_cols, ("cost", "cogs", "expense", "expenses", "wholesale"))
         net_col = _find_financial_column(original_cols, ("net_profit", "profit", "net_income", "earnings", "earning", "margin"))
+        sample_cat_vals = (
+            sample_df[category_col].dropna().tolist()
+            if category_col and category_col in sample_df.columns
+            else value_vars if is_wide_melt else None
+        )
+        cat_canon_map = _seed_category_canon_map(db, raw_conn, is_postgres, user_id, sample_values=sample_cat_vals)
 
         # Preserve string dtypes for IDs/SKUs/dates so leading zeros (004512) and customer IDs never cast as floats (1001.0)
         text_dtypes = {}
@@ -652,7 +830,7 @@ def process_and_load_csv(file_path: str, user_id: int, file_id: int = None):
             else:
                 rem_list = [None] * n
 
-            cat_list = _normalize_text_col(chunk[category_col], "Uncategorized") if category_col and category_col in chunk.columns else ["Uncategorized"] * n
+            cat_list = _normalize_category_col(chunk[category_col], cat_canon_map, "Uncategorized") if category_col and category_col in chunk.columns else ["Uncategorized"] * n
             sku_list = _normalize_text_col(chunk[sku_col], "UNKNOWN") if sku_col and sku_col in chunk.columns else ["UNKNOWN"] * n
             cust_list = _normalize_text_col(chunk[customer_col], "1") if customer_col and customer_col in chunk.columns else ["1"] * n
 

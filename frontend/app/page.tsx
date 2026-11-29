@@ -384,7 +384,7 @@ export default function App() {
       const res = await axios.post(`${API_BASE}/api/bam/integrations/connect`, payload, config);
       setConnectedIntegrations(prev => ({
         ...prev,
-        [activeConnectModal]: { connected: true, config: payload.config }
+        [activeConnectModal]: { connected: true, config: res.data.config || {} }
       }));
       setActiveConnectModal(null);
       setConnectDomain("");
@@ -1969,13 +1969,13 @@ export default function App() {
                 <UploadCloud size={36} className="text-[#C5A880]" />
               </div>
               <h2 className="text-2xl font-serif font-extrabold mb-2 text-[#111827] tracking-tight">Upload Dataset</h2>
-              <p className="text-[#7A746B] mb-8 text-sm font-medium">Drag and drop your <strong className="text-stone-900">.csv, .pdf, or .txt</strong> file to begin</p>
+              <p className="text-[#7A746B] mb-8 text-sm font-medium">Drag and drop your <strong className="text-stone-900">.csv, .xlsx, .xls, .pdf, or .txt</strong> file to begin</p>
               
               <div className="w-full relative group">
                 <input 
                   id="dataset-upload"
                   type="file" 
-                  accept=".csv,.pdf,.txt" 
+                  accept=".csv,.xlsx,.xlsm,.xls,.pdf,.txt" 
                   onChange={handleFileChange} 
                   disabled={loading}
                   className={`absolute inset-0 w-full h-full opacity-0 z-10 ${loading ? 'cursor-not-allowed' : 'cursor-pointer'}`}
@@ -1999,7 +1999,7 @@ export default function App() {
                         <UploadCloud size={28} className="text-[#C5A880]" />
                       </div>
                       <p className="font-bold text-[#111827] text-base mb-1">Select a file</p>
-                      <p className="text-xs text-[#7A746B] mt-1">Upload Data (CSV) or Documents (PDF, TXT)</p>
+                      <p className="text-xs text-[#7A746B] mt-1">Upload Data (CSV, Excel) or Documents (PDF, TXT)</p>
                     </div>
                   )}
                 </div>
@@ -3592,11 +3592,15 @@ export default function App() {
                         <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 shadow-xs font-bold text-xs ${
                           file.status === "failed"
                             ? "bg-rose-100 text-rose-600"
-                            : file.filename.toLowerCase().endsWith(".csv")
+                            : /\.(csv|xlsx|xlsm|xls)$/i.test(file.filename)
                             ? "bg-white text-stone-800 border border-[#DDD5C9]"
                             : "bg-white text-stone-800 border border-[#DDD5C9]"
                         }`}>
-                          {file.filename.toLowerCase().endsWith(".csv") ? "CSV" : "DOC"}
+                          {file.filename.toLowerCase().endsWith(".csv")
+                            ? "CSV"
+                            : /\.(xlsx|xlsm|xls)$/i.test(file.filename)
+                            ? "XLS"
+                            : "DOC"}
                         </div>
                         <div className="min-w-0">
                           <p className="font-bold text-[#111827] text-sm truncate" title={file.filename}>

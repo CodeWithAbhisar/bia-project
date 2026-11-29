@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 import traceback
 
-from models.database import get_db, Transaction, get_active_transaction_filter
+from models.database import get_db, Transaction, get_active_transaction_filter, normalize_category_label
 from api.auth import get_current_user_id
 
 router = APIRouter()
@@ -66,8 +66,8 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
         # Fetch latest stock_remaining per category via Top-N heapsort (LIMIT 1 per category) to avoid 1M-row disk sorts
         if has_any_remaining_col:
             for cat_key in list(category_stats.keys())[:100]:
-                latest_rem = (
-                    db.query(Transaction.stock_remaining)
+                latest_row = (
+                    db.query(Transaction.stock_remaining, Transaction.date)
                     .filter(
                         tx_filter,
                         Transaction.category == cat_key,
@@ -75,10 +75,11 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
                     )
                     .order_by(Transaction.date.desc(), Transaction.id.desc())
                     .limit(1)
-                    .scalar()
+                    .first()
                 )
-                if latest_rem is not None:
-                    category_stats[cat_key]['real_remaining'] = max(0, int(latest_rem))
+                if latest_row is not None and latest_row[0] is not None:
+                    category_stats[cat_key]['real_remaining'] = max(0, int(latest_row[0]))
+                    category_stats[cat_key]['latest_date'] = latest_row[1]
 
         if any_scalar_inventory:
             needs_legacy_raw_scan = False
@@ -116,9 +117,32 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
                         except (ValueError, TypeError):
                             pass
 
-        for row in sales_by_category:
-            cat = row.category
-            stats = category_stats[cat]
+        # Merge legacy case/whitespace duplicate categories cleanly after SQL lookups
+        merged_stats = {}
+        for raw_cat, stats in category_stats.items():
+            label = normalize_category_label(raw_cat, fallback="Uncategorized")
+            key = label.lower()
+            if key not in merged_stats:
+                merged_stats[key] = dict(stats, display_name=label)
+            else:
+                tgt = merged_stats[key]
+                tgt['sold_count'] += stats['sold_count']
+                tgt['total_rev'] += stats['total_rev']
+                tgt['real_sold'] += stats['real_sold']
+                tgt['has_real_sold'] = tgt['has_real_sold'] or stats['has_real_sold']
+                if stats['has_real_remaining']:
+                    if not tgt['has_real_remaining'] or (
+                        stats['latest_date'] is not None
+                        and (tgt['latest_date'] is None or str(stats['latest_date']) >= str(tgt['latest_date']))
+                    ):
+                        tgt['real_remaining'] = stats['real_remaining']
+                        tgt['latest_date'] = stats['latest_date']
+                    tgt['has_real_remaining'] = True
+                if tgt['display_name'] == tgt['display_name'].lower() and label != label.lower():
+                    tgt['display_name'] = label
+
+        for stats in merged_stats.values():
+            cat = stats['display_name']
 
             sold = stats['real_sold'] if stats['has_real_sold'] else stats['sold_count']
             if stats['has_real_remaining']:

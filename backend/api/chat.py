@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
-from models.database import get_db, Transaction, User, get_active_transaction_filter
+from models.database import get_db, Transaction, User, get_active_transaction_filter, aggregate_category_totals
 from api.auth import get_current_user_id
 from services.sarvam_client import generate_response_stream
 
@@ -35,15 +35,10 @@ def chat_with_assistant(
         if total_rows == 0:
             data_context = "No transaction data has been uploaded yet."
         else:
-            cat_rows = (
-                db.query(Transaction.category, func.sum(Transaction.amount).label("cat_rev"))
-                .filter(tx_filter)
-                .group_by(Transaction.category)
-                .all()
-            )
+            cat_rows = aggregate_category_totals(db, tx_filter)
             cat_summary = ", ".join([
-                f"{row.category or 'Uncategorized'}: ${round(float(row.cat_rev or 0.0), 2)}"
-                for row in cat_rows
+                f"{cat_name}: ${round(float(cat_rev or 0.0), 2)}"
+                for cat_name, cat_rev in cat_rows
             ])
 
             # Probe first row schema without loading ORM rows into RAM

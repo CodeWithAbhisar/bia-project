@@ -1,14 +1,18 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from jose import JWTError, jwt
 from datetime import datetime, timedelta, timezone
+from collections import defaultdict, deque
 from pydantic import BaseModel, Field
 import bcrypt
+import hmac
 import os
 import requests
 import secrets
+import threading
+import time
 import uuid
 import re
 
@@ -22,6 +26,41 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "686074278877-g6gnoercim8pevjs4
 
 security = HTTPBearer()
 router = APIRouter()
+
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def reset_rate_limiter() -> None:
+    """Clears in-memory auth rate-limit buckets (used by automated test suites)."""
+    with _RATE_LOCK:
+        _RATE_BUCKETS.clear()
+
+
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first_hop = forwarded.split(",")[0].strip()
+        if first_hop:
+            return first_hop
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(scope: str, key: str, limit: int, window_seconds: int = 900) -> None:
+    """Thread-safe sliding-window rate limiter raising HTTP 429 when limit is exceeded."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    bucket_key = f"{scope}:{key}"
+    with _RATE_LOCK:
+        q = _RATE_BUCKETS[bucket_key]
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many authentication attempts. Please wait a few minutes and try again.",
+            )
+        q.append(now)
 
 from typing import Optional
 
@@ -108,8 +147,11 @@ def get_current_user_id(credentials: HTTPAuthorizationCredentials = Depends(secu
         raise HTTPException(status_code=401, detail="Invalid token")
 
 @router.post("/api/auth/register")
-def register(user: UserRegister, db: Session = Depends(get_db)):
+def register(user: UserRegister, request: Request, db: Session = Depends(get_db)):
+    ip = _extract_client_ip(request)
+    _enforce_rate_limit("register_ip", ip, limit=10, window_seconds=900)
     email = _normalize_email(user.email)
+    _enforce_rate_limit("register_email", email, limit=5, window_seconds=900)
     # 0. Validate strong password requirements
     validate_password_strength(user.password)
 
@@ -128,8 +170,11 @@ def register(user: UserRegister, db: Session = Depends(get_db)):
     return {"message": "Account created successfully"}
 
 @router.post("/api/auth/login")
-def login(user: UserAuth, db: Session = Depends(get_db)):
+def login(user: UserAuth, request: Request, db: Session = Depends(get_db)):
+    ip = _extract_client_ip(request)
+    _enforce_rate_limit("login_ip", ip, limit=25, window_seconds=900)
     email = _normalize_email(user.email)
+    _enforce_rate_limit("login_email", f"{ip}:{email}", limit=10, window_seconds=900)
     db_user = db.query(User).filter(func.lower(User.email) == email).first()
     
     if (
@@ -198,25 +243,46 @@ def google_auth(req: GoogleAuthRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Google sign-in error: {str(e)}")
 
 @router.post("/api/auth/create-otp")
-def create_otp(req: SendOTPRequest, db: Session = Depends(get_db)):
+def create_otp(
+    req: SendOTPRequest,
+    request: Request,
+    x_internal_secret: str = Header(default="", alias="X-Internal-Secret"),
+    db: Session = Depends(get_db),
+):
+    expected_secret = os.getenv("INTERNAL_OTP_SECRET", "").strip()
+    if expected_secret:
+        if not x_internal_secret or not hmac.compare_digest(x_internal_secret.strip(), expected_secret):
+            raise HTTPException(status_code=403, detail="Unauthorized internal OTP request.")
+
+    ip = _extract_client_ip(request)
+    _enforce_rate_limit("otp_ip", ip, limit=20, window_seconds=900)
     email = _normalize_email(req.email)
+    _enforce_rate_limit("otp_email", email, limit=5, window_seconds=900)
     otp = _create_and_store_otp(email, db)
     return {"otp": otp}
 
+
 @router.post("/api/auth/send-otp")
-def send_otp(req: SendOTPRequest, db: Session = Depends(get_db)):
+def send_otp(req: SendOTPRequest, request: Request, db: Session = Depends(get_db)):
+    ip = _extract_client_ip(request)
+    _enforce_rate_limit("otp_ip", ip, limit=20, window_seconds=900)
     email = _normalize_email(req.email)
+    _enforce_rate_limit("otp_email", email, limit=5, window_seconds=900)
     otp = _create_and_store_otp(email, db)
-    
+
     success, err_msg = send_otp_email(email, otp)
     if not success:
         raise HTTPException(status_code=500, detail=f"Failed to deliver verification code: {err_msg}")
-        
+
     return {"message": "Verification code sent to your email."}
 
+
 @router.post("/api/auth/verify-otp")
-def verify_otp(req: VerifyOTPRequest, db: Session = Depends(get_db)):
+def verify_otp(req: VerifyOTPRequest, request: Request, db: Session = Depends(get_db)):
+    ip = _extract_client_ip(request)
+    _enforce_rate_limit("verify_ip", ip, limit=20, window_seconds=900)
     email = _normalize_email(req.email)
+    _enforce_rate_limit("verify_email", email, limit=10, window_seconds=900)
     otp_code = req.otp.strip()
     
     # 0. Validate strong password requirements

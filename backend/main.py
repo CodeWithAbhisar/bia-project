@@ -18,6 +18,9 @@ from models.database import get_db, FileRecord, ArchivedFile, SessionLocal
 from services.etl_service import process_and_load_csv
 from services.analytics_engine import get_overview_data, get_cashflow_data
 
+TABULAR_EXTENSIONS = (".csv", ".xlsx", ".xlsm", ".xls")
+SUPPORTED_UPLOAD_EXTENSIONS = (".csv", ".xlsx", ".xlsm", ".xls", ".pdf", ".txt")
+
 # 1. Import your secure token decoder
 from api.auth import router as auth_router, get_current_user_id 
 from api.chat import router as chat_router
@@ -129,7 +132,7 @@ def _recover_interrupted_uploads():
             if entry.startswith("temp_upload_") or (entry.startswith("temp_") and not os.path.isdir(entry)):
                 if os.path.isdir(entry):
                     shutil.rmtree(entry, ignore_errors=True)
-                elif entry.endswith((".csv", ".gz", ".pdf", ".txt", ".part")):
+                elif entry.endswith((".csv", ".xlsx", ".xlsm", ".xls", ".gz", ".pdf", ".txt", ".part")):
                     os.remove(entry)
     except Exception:
         pass
@@ -166,14 +169,14 @@ def background_process_file(file_location: str, user_id: int, file_id: int, file
     from services.vector_service import delete_file_vectors
     try:
         lower_name = filename.lower()
-        if lower_name.endswith('.csv'):
-            from services.etl_service import process_and_load_csv
-            process_and_load_csv(file_location, user_id=user_id, file_id=file_id)
+        if lower_name.endswith(TABULAR_EXTENSIONS):
+            from services.etl_service import process_and_load_tabular
+            process_and_load_tabular(file_location, user_id=user_id, file_id=file_id, original_filename=filename)
         elif lower_name.endswith(('.pdf', '.txt')):
             from services.vector_service import process_document
             process_document(file_location, user_id=user_id, file_id=file_id)
         else:
-            raise ValueError("Unsupported file type. Please upload .csv, .pdf, or .txt.")
+            raise ValueError("Unsupported file type. Please upload .csv, .xlsx, .xls, .pdf, or .txt.")
 
         db = SessionLocal()
         try:
@@ -279,8 +282,8 @@ def init_chunked_upload(req: dict, user_id: int = Depends(get_current_user_id)):
     _cleanup_stale_part_files()
     filename = str(req.get("filename") or "").strip()
     total_size = int(req.get("total_size") or 0)
-    if not filename or not filename.lower().endswith(('.csv', '.pdf', '.txt')):
-        raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv, .pdf, or .txt file.")
+    if not filename or not filename.lower().endswith(SUPPORTED_UPLOAD_EXTENSIONS):
+        raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv, .xlsx, .xls, .pdf, or .txt file.")
     if total_size <= 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
@@ -327,7 +330,7 @@ def complete_chunked_upload(
 
     if not re.fullmatch(r"[a-fA-F0-9]{16,64}", upload_id):
         raise HTTPException(status_code=400, detail="Invalid upload session.")
-    if not filename.lower().endswith(('.csv', '.pdf', '.txt')):
+    if not filename.lower().endswith(SUPPORTED_UPLOAD_EXTENSIONS):
         raise HTTPException(status_code=400, detail="Unsupported file format.")
 
     stage_dir = f"temp_upload_{user_id}_{upload_id}"
@@ -399,8 +402,8 @@ def complete_chunked_upload(
 @app.post("/api/upload")
 def upload_data(file: UploadFile = File(...), background_tasks: BackgroundTasks = BackgroundTasks(), user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
     filename = file.filename or "dataset.csv"
-    if not filename.lower().endswith(('.csv', '.pdf', '.txt')):
-        raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv, .pdf, or .txt file.")
+    if not filename.lower().endswith(SUPPORTED_UPLOAD_EXTENSIONS):
+        raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv, .xlsx, .xls, .pdf, or .txt file.")
 
     safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
     file_location = f"temp_{uuid.uuid4().hex}_{safe_filename}"
@@ -429,7 +432,7 @@ def get_user_profile(user_id: int = Depends(get_current_user_id), db: Session = 
         transaction_count = 0
         try:
             from models.database import Transaction
-            completed_csv_files = [f for f in files if f.status == "completed" and f.filename.lower().endswith(".csv")]
+            completed_csv_files = [f for f in files if f.status == "completed" and f.filename.lower().endswith(TABULAR_EXTENSIONS)]
             needs_legacy_count = any((getattr(f, "rows_loaded", 0) or 0) == 0 for f in completed_csv_files)
             if needs_legacy_count:
                 transaction_count = db.query(Transaction).filter(Transaction.user_id == user_id).count()

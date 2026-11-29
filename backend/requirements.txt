@@ -3,11 +3,12 @@ uvicorn
 sqlalchemy
 python-dotenv
 pandas
+openpyxl
+xlrd
 python-jose[cryptography]
 bcrypt
 requests
 pydantic
 python-multipart
 psycopg[binary]
-chromadb
 PyPDF2

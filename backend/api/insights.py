@@ -4,7 +4,7 @@ from sqlalchemy import func
 import pandas as pd
 import traceback
 
-from models.database import get_db, Transaction, get_active_transaction_filter, get_completed_rollup_summary
+from models.database import get_db, Transaction, get_active_transaction_filter, get_completed_rollup_summary, aggregate_category_totals
 from api.auth import get_current_user_id
 
 router = APIRouter()
@@ -22,10 +22,7 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
         if not daily_sales:
             return {"insights": [{"title": "No Data", "description": "Upload data to see insights.", "type": "info"}]}
         
-        cat_sales = db.query(
-            Transaction.category,
-            func.sum(Transaction.amount).label('cat_revenue')
-        ).filter(tx_filter).group_by(Transaction.category).order_by(func.sum(Transaction.amount).desc()).all()
+        cat_sales = aggregate_category_totals(db, tx_filter)
         
         product_sales = db.query(
             Transaction.product_sku,
@@ -48,18 +45,18 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
         insights = []
         
         if cat_sales:
-            top_category = cat_sales[0]
+            top_cat_name, top_cat_rev = cat_sales[0]
             insights.append({
                 "title": "Top Performing Category",
-                "description": f"'{top_category.category}' is driving the most revenue at ${top_category.cat_revenue:,.2f}.",
+                "description": f"'{top_cat_name}' is driving the most revenue at ${top_cat_rev:,.2f}.",
                 "type": "success"
             })
             
             if len(cat_sales) > 1:
-                bottom_cat = cat_sales[-1]
+                bot_cat_name, bot_cat_rev = cat_sales[-1]
                 insights.append({
                     "title": "Underperforming Category",
-                    "description": f"'{bottom_cat.category}' is your lowest earner (${bottom_cat.cat_revenue:,.2f}). Consider a promotional push or discounting.",
+                    "description": f"'{bot_cat_name}' is your lowest earner (${bot_cat_rev:,.2f}). Consider a promotional push or discounting.",
                     "type": "alert"
                 })
         
@@ -95,7 +92,7 @@ def get_insights(db: Session = Depends(get_db), user_id: int = Depends(get_curre
             vip_rev = float(rollup_info.get("top_customer_rev") or 0.0)
             vip_orders = int(rollup_info.get("top_customer_orders") or 0)
         if vip_id and str(vip_id) not in ('1', 'BATCH'):
-            total_rev = sum(c.cat_revenue for c in cat_sales) if cat_sales else 0.0
+            total_rev = sum(rev for _, rev in cat_sales) if cat_sales else 0.0
             pct = (vip_rev / total_rev) * 100 if total_rev > 0 else 0
             insights.append({
                 "title": "VIP Customer Detected",
