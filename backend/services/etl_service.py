@@ -375,7 +375,7 @@ def detect_csv_config(file_path: str) -> tuple[str, str, list[str], pd.DataFrame
             if df.empty or df.shape[1] == 0:
                 raise ValueError("CSV file contains no readable data rows.")
             return enc, sep, df.columns.tolist(), df
-        except UnicodeDecodeError as ue:
+        except UnicodeError as ue:
             last_err = ue
             continue
         except ValueError:
