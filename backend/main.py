@@ -7,6 +7,7 @@ import os
 import re
 import gzip
 import shutil
+import threading
 import time
 from dotenv import load_dotenv
 import hashlib
@@ -25,9 +26,83 @@ from api.insights import router as insights_router
 from api.bam import router as bam_router
 
 
+def _batch_delete_transactions(file_id: int | None = None, user_id: int | None = None, unlinked_only: bool = False, batch_size: int = 20000):
+    """Deletes large transaction sets in small indexed chunks to avoid DB statement/lock timeouts."""
+    from models.database import Transaction
+    while True:
+        db = SessionLocal()
+        try:
+            q = db.query(Transaction.id)
+            if file_id is not None:
+                q = q.filter(Transaction.file_id == file_id)
+            elif user_id is not None:
+                q = q.filter(Transaction.user_id == user_id)
+                if unlinked_only:
+                    q = q.filter(Transaction.file_id.is_(None))
+            else:
+                break
+            batch_ids = [row[0] for row in q.limit(batch_size).all()]
+            if not batch_ids:
+                break
+            db.query(Transaction).filter(Transaction.id.in_(batch_ids)).delete(synchronize_session=False)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            print(f"Batch delete notice: {exc}")
+            break
+        finally:
+            db.close()
+
+
+def _purge_deleting_file_records(deleting_file_ids: list[int], user_id: int | None = None):
+    """Background worker that chunks transaction deletes and removes deleting FileRecord tombstones."""
+    for fid in deleting_file_ids:
+        _batch_delete_transactions(file_id=fid)
+        db = SessionLocal()
+        try:
+            rec = db.query(FileRecord).filter(FileRecord.id == fid, FileRecord.status == "deleting").first()
+            if rec:
+                db.delete(rec)
+                db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+
+    if user_id is not None:
+        from models.database import IntegrationSetting
+        db = SessionLocal()
+        purge_unlinked = False
+        try:
+            remaining_files = db.query(FileRecord).filter(
+                FileRecord.user_id == user_id,
+                FileRecord.status != "deleting",
+            ).count()
+            connected_integrations = db.query(IntegrationSetting).filter(
+                IntegrationSetting.user_id == user_id,
+                IntegrationSetting.is_connected == 1,
+            ).count()
+            purge_unlinked = (remaining_files == 0 and connected_integrations == 0)
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+        if purge_unlinked:
+            _batch_delete_transactions(user_id=user_id, unlinked_only=True)
+
+
+def _background_reset_workspace(user_id: int, deleting_file_ids: list[int]):
+    """Background worker that finishes chunk-deleting deleted files and unlinked rows safely."""
+    from services.vector_service import delete_user_vectors
+    _purge_deleting_file_records(deleting_file_ids, user_id=None)
+    _batch_delete_transactions(user_id=user_id, unlinked_only=True)
+    delete_user_vectors(user_id)
+
+
 def _recover_interrupted_uploads():
-    """Marks orphaned in-flight uploads from prior crashes/restarts as failed and removes temp staging files."""
+    """Marks orphaned in-flight uploads from prior restarts as failed and resumes incomplete deletions."""
     db = SessionLocal()
+    deleting_ids = []
     try:
         from models.database import Transaction
         stale_records = db.query(FileRecord).filter(FileRecord.status == "processing").all()
@@ -37,11 +112,17 @@ def _recover_interrupted_uploads():
             rec.error_message = "Processing interrupted by server restart. Please re-upload the file."
         if stale_records:
             db.commit()
+
+        deleting_ids = [fid for (fid,) in db.query(FileRecord.id).filter(FileRecord.status == "deleting").all()]
     except Exception as e:
         print(f"Startup upload recovery notice: {e}")
         db.rollback()
     finally:
         db.close()
+
+    if deleting_ids:
+        t = threading.Thread(target=_purge_deleting_file_records, args=(deleting_ids,), daemon=True)
+        t.start()
 
     try:
         for entry in os.listdir("."):
@@ -171,7 +252,7 @@ def _enqueue_uploaded_file(
     existing_file = db.query(FileRecord).filter(
         FileRecord.user_id == user_id,
         FileRecord.file_hash == file_hash,
-        FileRecord.status != "failed",
+        FileRecord.status.notin_(("failed", "deleting")),
     ).first()
 
     if existing_file:
@@ -338,7 +419,10 @@ def get_user_profile(user_id: int = Depends(get_current_user_id), db: Session = 
         
         files = []
         try:
-            files = db.query(FileRecord).filter(FileRecord.user_id == user_id).all()
+            files = db.query(FileRecord).filter(
+                FileRecord.user_id == user_id,
+                FileRecord.status != "deleting",
+            ).all()
         except Exception:
             db.rollback()
 
@@ -415,59 +499,76 @@ def update_user_profile(req: dict, user_id: int = Depends(get_current_user_id), 
     return {"status": "updated", "full_name": user.full_name, "company": user.company}
 
 @app.delete("/api/user/files/{file_id}")
-def delete_user_file(file_id: int, user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
-    from models.database import Transaction, IntegrationSetting
+def delete_user_file(
+    file_id: int,
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
     from services.archive_service import archive_file_transactions
     from services.vector_service import delete_file_vectors
-    file_record = db.query(FileRecord).filter(FileRecord.id == file_id, FileRecord.user_id == user_id).first()
+    file_record = db.query(FileRecord).filter(
+        FileRecord.id == file_id,
+        FileRecord.user_id == user_id,
+        FileRecord.status != "deleting",
+    ).first()
     if not file_record:
         raise HTTPException(status_code=404, detail="File not found")
-    
-    # 1. Preserve the file's transaction snapshot in the hidden developer archive
-    try:
-        archive_file_transactions(db, file_record, user_id)
-    except Exception as e:
-        print(f"Archive notice: {e}")
-    
-    # 2. Delete associated transactions & ChromaDB vectors
-    db.query(Transaction).filter(Transaction.file_id == file_id).delete()
-    delete_file_vectors(user_id, file_id)
-    
-    # 3. Delete the file record
-    db.delete(file_record)
+
+    # 1. Snapshot a bounded sample for the developer archive before clearing
+    archive_file_transactions(db, file_record, user_id)
+
+    # 2. Mark tombstone as "deleting" immediately (returns <100ms even for 1M+ rows)
+    file_record.status = "deleting"
     db.commit()
+    delete_file_vectors(user_id, file_id)
 
-    # If no files remain and no integrations connected, purge any unlinked transactions
-    remaining_files = db.query(FileRecord).filter(FileRecord.user_id == user_id).count()
-    connected_integrations = db.query(IntegrationSetting).filter(
-        IntegrationSetting.user_id == user_id,
-        IntegrationSetting.is_connected == 1
-    ).count()
-    if remaining_files == 0 and connected_integrations == 0:
-        db.query(Transaction).filter(Transaction.user_id == user_id).delete()
-        db.commit()
-
+    # 3. Execute chunked transaction purge safely without proxy or Postgres statement timeouts
+    background_tasks.add_task(_purge_deleting_file_records, [file_id], user_id)
     return {"status": "Success", "message": "File and its data deleted."}
 
 @app.post("/api/user/reset-workspace")
-def reset_user_workspace(user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
-    """Purges all transactions, file records, vectors, and alerts for the user so workspace is a fresh clean slate."""
-    from models.database import Transaction, AlertNotification, IntegrationSetting
+def reset_user_workspace(
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Purges all transactions, file records, vectors, and alerts cleanly without timing out on 1M+ rows."""
+    from models.database import AlertNotification, IntegrationSetting, Transaction
     from services.archive_service import archive_all_user_transactions
-    from services.vector_service import delete_user_vectors
-    
-    # Preserve everything the user is about to lose into the hidden developer archive
-    try:
-        archive_all_user_transactions(db, user_id, reason="workspace-reset")
-    except Exception as e:
-        print(f"Archive notice: {e}")
-    
-    db.query(Transaction).filter(Transaction.user_id == user_id).delete()
-    db.query(FileRecord).filter(FileRecord.user_id == user_id).delete()
-    db.query(AlertNotification).filter(AlertNotification.user_id == user_id).delete()
-    db.query(IntegrationSetting).filter(IntegrationSetting.user_id == user_id).update({"is_connected": 0})
+
+    files = db.query(FileRecord).filter(
+        FileRecord.user_id == user_id,
+        FileRecord.status != "deleting",
+    ).all()
+    known_rows = sum(int(getattr(f, "rows_loaded", 0) or 0) for f in files) or None
+
+    # 1. Bounded snapshot in an isolated savepoint so any archive edge case never breaks reset
+    archive_all_user_transactions(db, user_id, reason="workspace-reset", known_count=known_rows)
+
+    # 2. Mark all active files "deleting" and clear immediate unlinked/quick-sale rows so UI updates at once
+    deleting_ids = [f.id for f in files]
+    if deleting_ids:
+        db.query(FileRecord).filter(FileRecord.id.in_(deleting_ids)).update(
+            {"status": "deleting"}, synchronize_session=False
+        )
+    unlinked_batch = [
+        r[0]
+        for r in db.query(Transaction.id)
+        .filter(Transaction.user_id == user_id, Transaction.file_id.is_(None))
+        .limit(5000)
+        .all()
+    ]
+    if unlinked_batch:
+        db.query(Transaction).filter(Transaction.id.in_(unlinked_batch)).delete(synchronize_session=False)
+    db.query(AlertNotification).filter(AlertNotification.user_id == user_id).delete(synchronize_session=False)
+    db.query(IntegrationSetting).filter(IntegrationSetting.user_id == user_id).update(
+        {"is_connected": 0}, synchronize_session=False
+    )
     db.commit()
-    delete_user_vectors(user_id)
+
+    # 3. Purge remaining transactions in 20k indexed batches + clear Chroma vectors
+    background_tasks.add_task(_background_reset_workspace, user_id, deleting_ids)
     return {"status": "Success", "message": "All workspace data and transactions purged."}
 
 # Developer-only: view hidden archive of deleted files / workspace resets.

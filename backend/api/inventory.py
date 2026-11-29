@@ -63,30 +63,22 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
                 'latest_date': None,
             }
 
-        # Fetch true latest stock_remaining per category via window function so older categories aren't missed
+        # Fetch latest stock_remaining per category via Top-N heapsort (LIMIT 1 per category) to avoid 1M-row disk sorts
         if has_any_remaining_col:
-            ranked_sub = (
-                db.query(
-                    Transaction.category.label("cat"),
-                    Transaction.stock_remaining.label("rem_val"),
-                    func.row_number()
-                    .over(
-                        partition_by=Transaction.category,
-                        order_by=[Transaction.date.desc(), Transaction.id.desc()],
+            for cat_key in list(category_stats.keys())[:100]:
+                latest_rem = (
+                    db.query(Transaction.stock_remaining)
+                    .filter(
+                        tx_filter,
+                        Transaction.category == cat_key,
+                        Transaction.stock_remaining.isnot(None),
                     )
-                    .label("rn"),
+                    .order_by(Transaction.date.desc(), Transaction.id.desc())
+                    .limit(1)
+                    .scalar()
                 )
-                .filter(tx_filter, Transaction.stock_remaining.isnot(None))
-                .subquery()
-            )
-            rem_rows = (
-                db.query(ranked_sub.c.cat, ranked_sub.c.rem_val)
-                .filter(ranked_sub.c.rn == 1)
-                .all()
-            )
-            for cat, rem_val in rem_rows:
-                if cat in category_stats:
-                    category_stats[cat]['real_remaining'] = max(0, int(rem_val))
+                if latest_rem is not None:
+                    category_stats[cat_key]['real_remaining'] = max(0, int(latest_rem))
 
         if any_scalar_inventory:
             needs_legacy_raw_scan = False

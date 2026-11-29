@@ -334,14 +334,14 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [token]);
 
-  // Feature 1: Real-Time Polling & Heartbeat (every 12 seconds)
+  // Feature 1: Real-Time Polling & Heartbeat (every 30 seconds, paused during heavy upload/reset)
   useEffect(() => {
-    if (!token || !autoSyncEnabled) return;
+    if (!token || !autoSyncEnabled || loading || isResettingWorkspace) return;
     const interval = setInterval(() => {
       syncBAMPulse(true);
-    }, 12000);
+    }, 30000);
     return () => clearInterval(interval);
-  }, [token, autoSyncEnabled, syncBAMPulse]);
+  }, [token, autoSyncEnabled, loading, isResettingWorkspace, syncBAMPulse]);
 
   // Feature 4: Drill-Down Analysis Trigger
   const handleOpenDrilldown = async (category = "all", date?: string) => {
@@ -438,19 +438,27 @@ export default function App() {
     }
     setIsResettingWorkspace(true);
     try {
-      const config = { headers: { Authorization: `Bearer ${token}` } };
+      const config = { headers: { Authorization: `Bearer ${token}` }, timeout: 120000 };
       await axios.post(`${API_BASE}/api/user/reset-workspace`, {}, config);
       setConnectedIntegrations({
         shopify: { connected: false, config: {} },
         stripe: { connected: false, config: {} },
         square: { connected: false, config: {} }
       });
+      setOverviewData({ kpis: { total_revenue: 0, clv: 0, mom_growth: 0, top_region: null }, revenue_trend: [] });
+      setCashflowData(null);
+      setInventoryData([]);
+      setInventoryMetrics(null);
+      setInsightsData([]);
+      setBamLive(null);
+      setBamScorecards(null);
       setStreamToast({ message: "Workspace reset successfully. All transactions and files cleared.", type: "success" });
       setTimeout(() => setStreamToast(null), 4000);
       await fetchProfile();
       await fetchAllData();
     } catch (err: any) {
-      alert(err.response?.data?.detail || "Failed to reset workspace.");
+      const msg = err?.response?.data?.detail || (err?.response?.status ? `Reset failed (HTTP ${err.response.status}). Please retry.` : "Failed to reset workspace.");
+      alert(msg);
     } finally {
       setIsResettingWorkspace(false);
     }
@@ -535,12 +543,12 @@ export default function App() {
   const handleDeleteFile = async (fileId: number) => {
     if (!confirm("Are you sure you want to delete this file and all its data?")) return;
     try {
-      const config = { headers: { Authorization: `Bearer ${token}` } };
+      const config = { headers: { Authorization: `Bearer ${token}` }, timeout: 120000 };
       await axios.delete(`${API_BASE}/api/user/files/${fileId}`, config);
-      fetchProfile();
-      fetchAllData();
-    } catch {
-      alert("Failed to delete file");
+      await fetchProfile();
+      await fetchAllData();
+    } catch (err: any) {
+      alert(err?.response?.data?.detail || "Failed to delete file");
     }
   };
 
