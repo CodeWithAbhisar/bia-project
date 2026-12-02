@@ -1131,6 +1131,7 @@ export default function App() {
   const displayInvLabel = hasAnyData ? (bamScorecards?.inventory_scorecard?.label || "No Data") : "No Data";
   const displayInvColor = hasAnyData ? (bamScorecards?.inventory_scorecard?.color || 'slate') : 'slate';
   const displayInvLowStock = hasAnyData ? (bamScorecards?.inventory_scorecard?.low_stock_count || 0) : 0;
+  const displayInvOutOfStock = hasAnyData ? (bamScorecards?.inventory_scorecard?.out_of_stock_count || 0) : 0;
   const displayLiveEvents = hasAnyData ? ((bamLive?.total_transactions !== undefined ? bamLive.total_transactions : totalUnitsSold) || 0) : 0;
   const displayLiveVelocity = hasAnyData ? (bamLive?.recent_velocity_per_day ?? 0) : 0;
   const displayRevenueTrend = hasAnyData ? (overviewData?.revenue_trend || []) : [];
@@ -2399,11 +2400,17 @@ export default function App() {
                   </span>
                 </div>
                 <div className="flex items-baseline justify-between mb-2">
-                  <h4 className={`text-2xl font-black ${displayInvScore > 0 ? 'text-[#1B5E39]' : 'text-[#111827]'}`}>
+                  <h4 className={`text-2xl font-black ${
+                    displayInvColor === 'rose' ? 'text-rose-700' :
+                    displayInvColor === 'amber' ? 'text-amber-700' :
+                    displayInvScore > 0 ? 'text-[#1B5E39]' : 'text-[#111827]'
+                  }`}>
                     {displayInvScore}<span className="text-sm text-[#7A746B] font-medium">/100</span>
                   </h4>
                   <span className="text-xs text-[#7A746B] font-semibold">
-                    {displayInvLowStock} Low Stock
+                    {displayInvOutOfStock > 0
+                      ? `${displayInvOutOfStock} Out • ${displayInvLowStock} Low`
+                      : `${displayInvLowStock} Low Stock`}
                   </span>
                 </div>
                 <div className="w-full bg-[#EAE3D6] rounded-full h-2.5 overflow-hidden">
@@ -2417,7 +2424,11 @@ export default function App() {
                   ></div>
                 </div>
                 <p className="text-[11px] text-[#7A746B] mt-3 flex items-center gap-1.5 font-medium">
-                  <span className={`w-2 h-2 rounded-full ${displayInvScore > 0 ? 'bg-[#1B5E39]' : 'bg-[#A39E93]'}`}></span> Automated replenishment threshold monitoring
+                  <span className={`w-2 h-2 rounded-full ${
+                    displayInvColor === 'rose' ? 'bg-rose-500' :
+                    displayInvColor === 'amber' ? 'bg-amber-500' :
+                    displayInvScore > 0 ? 'bg-[#1B5E39]' : 'bg-[#A39E93]'
+                  }`}></span> Automated replenishment threshold monitoring
                 </p>
               </div>
 

@@ -778,7 +778,7 @@ def get_bam_scorecards(
             target_status = "behind"
             target_color = "rose"
 
-    # 2. Inventory Health Index (reuse shared inventory service for consistent status)
+    # 2. Inventory Health Index (dynamic 0-100 score across stockouts, low buffer, runway DIO & sell-through)
     from api.inventory import get_inventory
     inv_result = get_inventory(db=db, user_id=user_id)
     inv_items = inv_result.get("inventory", [])
@@ -794,21 +794,71 @@ def get_bam_scorecards(
         low_stock_count = sum(1 for item in inv_items if item.get("status") == "Low Stock")
         out_of_stock_count = sum(1 for item in inv_items if item.get("status") == "Out of Stock")
 
+        weighted_sum = 0.0
+        total_weight = 0.0
+        total_dio = 0.0
+        for item in inv_items:
+            sold = max(0, int(item.get("sold") or 0))
+            rem = max(0, int(item.get("remaining") or 0))
+            st_rate = float(item.get("sell_through_rate") or 0.0)
+            dio = float(item.get("dio") or 0.0)
+            item_status = item.get("status") or "In Stock"
+
+            if item_status == "Out of Stock" or rem <= 0:
+                cat_score = 10.0
+            elif item_status == "Low Stock":
+                rem_ratio = min(1.0, rem / 50.0)
+                dio_ratio = min(1.0, dio / 10.0) if dio > 0 else rem_ratio
+                cat_score = 35.0 + 37.0 * min(rem_ratio, dio_ratio)
+            else:
+                if dio <= 0:
+                    dio_score = 72.0
+                elif dio < 15.0:
+                    dio_score = 72.0 + (dio / 15.0) * 23.0
+                elif dio <= 60.0:
+                    dio_score = 98.0
+                elif dio <= 180.0:
+                    dio_score = 98.0 - ((dio - 60.0) / 120.0) * 22.0
+                else:
+                    dio_score = max(64.0, 76.0 - min(12.0, (dio - 180.0) / 300.0))
+
+                st_score = max(55.0, 100.0 - abs(st_rate - 55.0) * 0.75)
+                cat_score = 0.65 * dio_score + 0.35 * st_score
+
+            weight = max(1.0, float(sold + rem))
+            weighted_sum += cat_score * weight
+            total_weight += weight
+            total_dio += dio
+
+        raw_score = int(round(weighted_sum / total_weight)) if total_weight > 0 else 0
+        avg_dio = total_dio / len(inv_items)
+
         if out_of_stock_count > 0:
             inv_status = "critical"
-            inv_score = 45
+            inv_score = max(15, min(64, raw_score))
             inv_color = "rose"
-            inv_label = f"{out_of_stock_count} Category Out of Stock"
+            noun = "Category" if out_of_stock_count == 1 else "Categories"
+            inv_label = f"{out_of_stock_count} {noun} Out of Stock"
         elif low_stock_count > 0:
             inv_status = "warning"
-            inv_score = 75
+            inv_score = max(40, min(82, raw_score))
             inv_color = "amber"
-            inv_label = f"{low_stock_count} Category Low Stock"
+            noun = "Category" if low_stock_count == 1 else "Categories"
+            inv_label = f"{low_stock_count} {noun} Low Stock"
         else:
-            inv_status = "optimal"
-            inv_score = 98
-            inv_color = "emerald"
-            inv_label = "Optimal Levels"
+            inv_score = max(30, min(100, raw_score))
+            if inv_score >= 88:
+                inv_status = "optimal"
+                inv_color = "emerald"
+                inv_label = "Optimal Levels"
+            elif inv_score >= 74:
+                inv_status = "healthy"
+                inv_color = "emerald"
+                inv_label = "Monitor Buffer" if avg_dio < 15.0 else "Balanced Stock"
+            else:
+                inv_status = "overstocked"
+                inv_color = "amber"
+                inv_label = "Excess Stock"
 
     # 3. Category Distribution for Donut Chart
     cat_sales = aggregate_category_totals(db, tx_filter)

@@ -192,3 +192,54 @@ def test_real_sample_dataset_if_present(client, make_auth_headers):
     prof = client.get("/api/user/profile", headers=headers).json()
     assert prof["files"][0]["status"] == "completed"
     assert prof["transaction_count"] == 2823
+
+
+def test_inventory_health_index_is_dynamic_across_scenarios(client, make_auth_headers):
+    # Case 1: Optimal balanced buffer (30-day runway, ~55% sell-through -> >= 90)
+    h1 = make_auth_headers("inv_opt@example.com")
+    csv_opt = (
+        "Date,Category,SKU,Customer,Amount,Quantity,Remaining\n"
+        "2026-04-01,Coffee,COF-1,C1,1000,120,100\n"
+        "2026-04-02,Tea,TEA-1,C2,800,90,95\n"
+    ).encode("utf-8")
+    assert client.post("/api/upload", headers=h1, files={"file": ("opt.csv", csv_opt, "text/csv")}).status_code == 200
+    sc_opt = client.get("/api/bam/scorecards", headers=h1).json()["inventory_scorecard"]
+    assert sc_opt["score"] >= 90
+    assert sc_opt["status"] == "optimal"
+
+    # Case 2: Heavy overstock / stagnant SKU -> penalized well below 98
+    h2 = make_auth_headers("inv_over@example.com")
+    csv_over = (
+        "Date,Category,SKU,Customer,Amount,Quantity,Remaining\n"
+        "2026-04-01,Gadgets,GAD-1,C1,200,5,900\n"
+    ).encode("utf-8")
+    assert client.post("/api/upload", headers=h2, files={"file": ("over.csv", csv_over, "text/csv")}).status_code == 200
+    sc_over = client.get("/api/bam/scorecards", headers=h2).json()["inventory_scorecard"]
+    assert sc_over["score"] < 80
+    assert sc_over["color"] == "amber"
+
+    # Case 3: No Remaining column -> simulated 80% sell-through / 7.5d DIO scores dynamically (~83), not static 98
+    h3 = make_auth_headers("inv_sim@example.com")
+    csv_sim = (
+        "Date,Category,SKU,Customer,Amount,Quantity\n"
+        "2026-04-01,Snacks,SNK-1,C1,5000,1000\n"
+    ).encode("utf-8")
+    assert client.post("/api/upload", headers=h3, files={"file": ("sim.csv", csv_sim, "text/csv")}).status_code == 200
+    sc_sim = client.get("/api/bam/scorecards", headers=h3).json()["inventory_scorecard"]
+    assert 75 <= sc_sim["score"] <= 87
+    assert sc_sim["label"] == "Monitor Buffer"
+
+    # Case 4: Mixed Out of Stock + Low Stock + Healthy -> dynamic critical score reflecting category mix
+    h4 = make_auth_headers("inv_mix@example.com")
+    csv_mix = (
+        "Date,Category,SKU,Customer,Amount,Quantity,Remaining\n"
+        "2026-04-01,CatOut,S1,C1,500,80,0\n"
+        "2026-04-01,CatLow,S2,C2,500,80,15\n"
+        "2026-04-01,CatOk,S3,C3,500,80,90\n"
+    ).encode("utf-8")
+    assert client.post("/api/upload", headers=h4, files={"file": ("mix.csv", csv_mix, "text/csv")}).status_code == 200
+    sc_mix = client.get("/api/bam/scorecards", headers=h4).json()["inventory_scorecard"]
+    assert sc_mix["color"] == "rose"
+    assert sc_mix["out_of_stock_count"] == 1
+    assert sc_mix["low_stock_count"] == 1
+    assert 15 <= sc_mix["score"] <= 64 and sc_mix["score"] != 45

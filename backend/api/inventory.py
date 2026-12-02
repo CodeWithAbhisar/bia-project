@@ -164,7 +164,7 @@ def get_inventory(db: Session = Depends(get_db), user_id: int = Depends(get_curr
 
             if stock_remaining <= 0:
                 status = "Out of Stock"
-            elif stock_remaining < 50:
+            elif stock_remaining < 50 or (stats['has_real_remaining'] and sold > 0 and 0 < dio < 7):
                 status = "Low Stock"
             else:
                 status = "In Stock"
